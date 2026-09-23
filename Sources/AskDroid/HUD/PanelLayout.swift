@@ -13,6 +13,7 @@ enum PanelLayout {
     /// once a plausible value is available.
     static func fallbackContentHeight(for session: AskSession) -> CGFloat {
         if session.isSettingsOpen { return Theme.settingsContentHeight }
+        if session.isHistoryOpen { return Theme.historyContentHeight }
         var height = Theme.composerContentHeight
         if !session.images.isEmpty { height += Theme.imageStripHeight }
         if session.phase == .running

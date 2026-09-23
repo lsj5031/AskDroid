@@ -21,6 +21,32 @@ actor DroidEngine: EngineClient {
         settings: AppSettings,
         onEvent: @escaping @Sendable (EngineEvent) -> Void
     ) async throws -> SessionHandle {
+        try await start(settings: settings, resuming: nil, onEvent: onEvent)
+    }
+
+    func resume(
+        _ session: SessionSummary,
+        settings: AppSettings,
+        onEvent: @escaping @Sendable (EngineEvent) -> Void
+    ) async throws -> SessionHandle {
+        guard session.engine == .droid else {
+            throw EngineError.failed("That session belongs to \(session.engine.title).")
+        }
+        let handle = try await start(settings: settings, resuming: session, onEvent: onEvent)
+        do {
+            try await handle.awaitReady()
+        } catch {
+            await close(handle)
+            throw error
+        }
+        return handle
+    }
+
+    private func start(
+        settings: AppSettings,
+        resuming session: SessionSummary?,
+        onEvent: @escaping @Sendable (EngineEvent) -> Void
+    ) async throws -> SessionHandle {
         guard let executable = BinaryDiscovery.resolve(
             engine: .droid,
             override: settings.droidPath,
@@ -29,11 +55,20 @@ actor DroidEngine: EngineClient {
             throw EngineError.binaryNotFound(.droid)
         }
 
-        let cwd = settings.resolvedWorkingDirectory
-        try FileManager.default.createDirectory(
-            atPath: cwd,
-            withIntermediateDirectories: true
-        )
+        let cwd: String
+        if let session {
+            cwd = session.workingDirectory
+            var isDirectory: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: cwd, isDirectory: &isDirectory), isDirectory.boolValue else {
+                throw EngineError.failed("The session's folder no longer exists: \(cwd)")
+            }
+        } else {
+            cwd = settings.resolvedWorkingDirectory
+            try FileManager.default.createDirectory(
+                atPath: cwd,
+                withIntermediateDirectories: true
+            )
+        }
         try FileManager.default.createDirectory(
             atPath: settings.resolvedAnswersDirectory,
             withIntermediateDirectories: true
@@ -47,15 +82,24 @@ actor DroidEngine: EngineClient {
         let config = EngineProcessRunner.Configuration(
             engine: .droid,
             initialActivity: "Opening a Droid session…",
-            initializeSession: { process, session in
-                let id = await session.registerRequest(as: .initialize)
+            initializeSession: { process, state in
+                if let session {
+                    let id = await state.registerRequest(as: .loadSession)
+                    try process.write(try JSONRPC.encodeLine(JSONRPC.request(
+                        id: id,
+                        method: "droid.load_session",
+                        params: Self.loadSessionParams(sessionID: session.reference)
+                    )))
+                    return
+                }
+                let id = await state.registerRequest(as: .initialize)
                 try process.write(try JSONRPC.encodeLine(JSONRPC.request(
                     id: id,
                     method: "droid.initialize_session",
                     params: Self.initializeParams(from: settings)
                 )))
             },
-            acceptTimeoutMessage: "Droid did not start a session in time.",
+            acceptTimeoutMessage: session == nil ? "Droid did not start a session in time." : "Droid did not load that session in time.",
             turnTimeoutMessage: "Droid did not finish in 10 minutes.",
             isInitialAccepted: { await $0.didInitialize },
             isAuthError: { line in
@@ -108,6 +152,7 @@ actor DroidEngine: EngineClient {
             settings: settings,
             sink: onEvent,
             config: config,
+            workingDirectory: cwd,
             makeProcess: {
                 try self.launcher.launch(
                     executable: executable,
@@ -227,10 +272,13 @@ actor DroidEngine: EngineClient {
             if let id = stringID(message["id"]), let kind = await session.requestKind(for: id) {
                 await session.fulfillRequest(id: id)
                 switch kind {
-                case .contextStats, .interrupt, .closeSession, .steer:
+                case .contextStats, .interrupt, .closeSession, .steer, .updateSettings:
                     // Bookkeeping requests must not tear down the session.
                     fatal = false
-                case .initialize, .userMessage:
+                case .initialize, .loadSession:
+                    await session.failInitialize(detail)
+                    fatal = true
+                case .userMessage:
                     fatal = true
                 }
             }
@@ -264,8 +312,37 @@ actor DroidEngine: EngineClient {
                     }
                 }
                 return
+            case .loadSession:
+                let result = message["result"] as? [String: Any]
+                let loaded = result?["settings"] as? [String: Any]
+                if let modelId = loaded?["modelId"] as? String {
+                    await session.setModel(modelId)
+                    onEvent(.log(turnID, "Model \(modelId)"))
+                }
+                // load_session restores the session's saved settings (often
+                // from a TUI run at a different autonomy). Re-apply
+                // AskDroid's overrides so e.g. Read-only still holds. Written
+                // before readiness, so it lands ahead of the first message.
+                let overrides = Self.sessionSettingsOverrides(from: session.settings)
+                if !overrides.isEmpty {
+                    let id = await session.registerRequest(as: .updateSettings)
+                    if let line = try? JSONRPC.encodeLine(JSONRPC.request(
+                        id: id,
+                        method: "droid.update_session_settings",
+                        params: overrides
+                    )) {
+                        try? process.write(line)
+                    }
+                    if let model = overrides["modelId"] as? String {
+                        await session.setModel(model)
+                    }
+                }
+                await session.markInitialized()
+                return
             case .userMessage:
                 onEvent(.activity(turnID, "Droid is working…"))
+                return
+            case .updateSettings:
                 return
             case .contextStats:
                 if let result = message["result"] as? [String: Any],
@@ -408,6 +485,29 @@ actor DroidEngine: EngineClient {
         }
         if let autonomy = settings.autonomy.protocolValue {
             params["autonomyLevel"] = autonomy
+        }
+        return params
+    }
+
+    static func loadSessionParams(sessionID: String) -> [String: Any] {
+        [
+            "sessionId": sessionID,
+            "autoRejectPermissionRequests": true,
+        ]
+    }
+
+    /// AskDroid's overrides for `droid.update_session_settings` on a resumed
+    /// session. Empty when every setting defers to Droid.
+    static func sessionSettingsOverrides(from settings: AppSettings) -> [String: Any] {
+        var params: [String: Any] = [:]
+        if let autonomy = settings.autonomy.protocolValue {
+            params["autonomyLevel"] = autonomy
+        }
+        if let model = settings.modelOverride.trimmedOrNil {
+            params["modelId"] = model
+        }
+        if let reasoning = settings.reasoning.protocolValue {
+            params["reasoningEffort"] = reasoning
         }
         return params
     }

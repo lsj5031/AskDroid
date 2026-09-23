@@ -21,6 +21,37 @@ actor PiEngine: EngineClient {
         settings: AppSettings,
         onEvent: @escaping @Sendable (EngineEvent) -> Void
     ) async throws -> SessionHandle {
+        try await start(settings: settings, resuming: nil, onEvent: onEvent)
+    }
+
+    func resume(
+        _ session: SessionSummary,
+        settings: AppSettings,
+        onEvent: @escaping @Sendable (EngineEvent) -> Void
+    ) async throws -> SessionHandle {
+        guard session.engine == .pi else {
+            throw EngineError.failed("That session belongs to \(session.engine.title).")
+        }
+        // Pi treats a missing --session path as "create it", which would
+        // look like a successful resume of an empty conversation.
+        guard fileExists(session.reference) else {
+            throw EngineError.failed("That Pi session file no longer exists.")
+        }
+        let handle = try await start(settings: settings, resuming: session, onEvent: onEvent)
+        do {
+            try await handle.awaitReady()
+        } catch {
+            await close(handle)
+            throw error
+        }
+        return handle
+    }
+
+    private func start(
+        settings: AppSettings,
+        resuming session: SessionSummary?,
+        onEvent: @escaping @Sendable (EngineEvent) -> Void
+    ) async throws -> SessionHandle {
         guard let executable = BinaryDiscovery.resolve(
             engine: .pi,
             override: settings.piPath,
@@ -29,11 +60,20 @@ actor PiEngine: EngineClient {
             throw EngineError.binaryNotFound(.pi)
         }
 
-        let cwd = settings.resolvedWorkingDirectory
-        try FileManager.default.createDirectory(
-            atPath: cwd,
-            withIntermediateDirectories: true
-        )
+        let cwd: String
+        if let session {
+            cwd = session.workingDirectory
+            var isDirectory: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: cwd, isDirectory: &isDirectory), isDirectory.boolValue else {
+                throw EngineError.failed("The session's folder no longer exists: \(cwd)")
+            }
+        } else {
+            cwd = settings.resolvedWorkingDirectory
+            try FileManager.default.createDirectory(
+                atPath: cwd,
+                withIntermediateDirectories: true
+            )
+        }
         try FileManager.default.createDirectory(
             atPath: settings.resolvedAnswersDirectory,
             withIntermediateDirectories: true
@@ -44,18 +84,23 @@ actor PiEngine: EngineClient {
             await stale.terminateProcess()
         }
 
+        let isResume = session != nil
         let config = EngineProcessRunner.Configuration(
             engine: .pi,
             initialActivity: "Opening a Pi session…",
-            initializeSession: { _, _ in
-                // Pi has no initialization handshake; the process accepts
-                // prompts as soon as it is running.
+            initializeSession: { process, state in
+                // A fresh Pi process accepts prompts immediately. A resumed
+                // one is probed with get_state so a session Pi can't load
+                // fails at pick time.
+                guard isResume else { return }
+                let id = await state.registerRequest(as: .initialize)
+                try process.write(try Self.encodeJSON(["id": id, "type": "get_state"]))
             },
-            acceptTimeoutMessage: "Pi did not accept the prompt in time.",
+            acceptTimeoutMessage: isResume ? "Pi did not load that session in time." : "Pi did not accept the prompt in time.",
             turnTimeoutMessage: "Pi did not finish in 10 minutes.",
-            // Readiness is immediate; prompt acceptance is guarded by the
-            // per-turn timer instead.
-            isInitialAccepted: { _ in true },
+            // Fresh sessions are ready at once; prompt acceptance is guarded
+            // by the per-turn timer instead.
+            isInitialAccepted: { state in isResume ? await state.didInitialize : true },
             isAuthError: { line in
                 line.localizedCaseInsensitiveContains("not authenticated")
                     || line.localizedCaseInsensitiveContains("auth_unavailable")
@@ -99,10 +144,11 @@ actor PiEngine: EngineClient {
             settings: settings,
             sink: onEvent,
             config: config,
+            workingDirectory: cwd,
             makeProcess: {
                 try self.launcher.launch(
                     executable: executable,
-                    arguments: Self.arguments(from: settings),
+                    arguments: Self.arguments(from: settings, sessionPath: session?.reference),
                     environment: EngineSupport.augmentedEnvironment(),
                     cwd: cwd
                 )
@@ -252,6 +298,25 @@ actor PiEngine: EngineClient {
                    let window = Self.statValue(usage["contextWindow"])
                 {
                     onEvent(.contextStats(used: tokens, limit: window))
+                }
+                return
+            case "get_state":
+                guard let id = json["id"] as? String,
+                      await session.requestKind(for: id) == .initialize
+                else { return }
+                await session.fulfillRequest(id: id)
+                if json["success"] as? Bool == true {
+                    if let data = json["data"] as? [String: Any],
+                       let model = Self.modelName(data["model"])
+                    {
+                        await session.setModel(model)
+                    }
+                    await session.markInitialized()
+                    onEvent(.log(turnID, "session loaded"))
+                } else {
+                    let error = (json["error"] as? String) ?? "Pi could not load that session."
+                    await session.failInitialize(error)
+                    process.terminate()
                 }
                 return
             case "new_session", "abort":
@@ -443,11 +508,13 @@ actor PiEngine: EngineClient {
         }
     }
 
-    static func arguments(from settings: AppSettings) -> [String] {
-        var arguments = [
-            "--mode", "rpc",
-            "--no-session",
-        ]
+    /// Pi persists sessions under `~/.pi/agent/sessions` so AskDroid's own
+    /// conversations show up in session history and can be resumed.
+    static func arguments(from settings: AppSettings, sessionPath: String? = nil) -> [String] {
+        var arguments = ["--mode", "rpc"]
+        if let sessionPath {
+            arguments += ["--session", sessionPath]
+        }
         if let model = settings.modelOverride.trimmedOrNil {
             arguments += ["--model", model]
         }
@@ -524,5 +591,13 @@ actor PiEngine: EngineClient {
 
     private static func statValue(_ value: Any?) -> Int? {
         intValue(value)
+    }
+
+    /// `get_state.model` is either a model object or, on older builds, a
+    /// bare id string.
+    private static func modelName(_ value: Any?) -> String? {
+        if let name = value as? String, !name.isEmpty { return name }
+        guard let object = value as? [String: Any] else { return nil }
+        return (object["id"] as? String) ?? (object["name"] as? String)
     }
 }

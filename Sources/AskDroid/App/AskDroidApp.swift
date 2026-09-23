@@ -53,6 +53,42 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             .store(in: &cancellables)
 
+        // History open/close, and the composer's "Continuing…" line
+        // appearing after a resume, both change the panel height.
+        Publishers.CombineLatest(session.$isHistoryOpen, session.$resumedSession.map { $0 != nil })
+            .dropFirst()
+            .removeDuplicates { $0 == $1 }
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                self?.panel?.reposition()
+            }
+            .store(in: &cancellables)
+
+        // The history overlay hugs its list, so rows arriving (or an error
+        // line appearing) resize the panel.
+        Publishers.CombineLatest3(
+            session.$history.map(\.count),
+            session.$isHistoryLoading,
+            session.$historyError.map { $0 != nil }
+        )
+            .dropFirst()
+            .removeDuplicates { $0 == $1 }
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                guard self?.session.isHistoryOpen == true else { return }
+                self?.panel?.reposition()
+            }
+            .store(in: &cancellables)
+
+        session.$hasUnseenResult
+            .removeDuplicates()
+            .dropFirst()
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                self?.panel?.updateVisibility()
+            }
+            .store(in: &cancellables)
+
         session.$images
             .map(\.count)
             .removeDuplicates()
@@ -150,9 +186,13 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         if status != noErr {
             session.notice = "Could not exclusively register \(session.settings.hotkeyDisplay). Another app may already own that shortcut."
+            session.hotkeyError = "\(session.settings.hotkeyDisplay) is already in use by another app. Choose another shortcut."
             AskLog.line("hotkey register failed status=\(status)")
-        } else if session.notice?.contains("Could not exclusively register") == true {
-            session.notice = nil
+        } else {
+            session.hotkeyError = nil
+            if session.notice?.contains("Could not exclusively register") == true {
+                session.notice = nil
+            }
         }
     }
 

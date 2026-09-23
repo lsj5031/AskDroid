@@ -126,14 +126,35 @@ final class AskSession: ObservableObject {
     @Published var copied = false
     @Published var elapsed: TimeInterval = 0
     @Published var notice: String?
+    /// Registration failure for the configured hotkey, shown under the
+    /// recorder in Settings.
+    @Published var hotkeyError: String?
+    /// A settled turn finished while the panel was hidden and hasn't been
+    /// looked at. The notch wings cover menu-bar space, so a settled pill
+    /// only shows while this is set.
+    @Published private(set) var hasUnseenResult = false
+
+    // Session history (in-panel overlay, like Settings).
+    @Published var isHistoryOpen = false
+    @Published var historyIncludesAllWorkspaces = false
+    @Published private(set) var history: [SessionSummary] = []
+    @Published private(set) var isHistoryLoading = false
+    @Published var historyError: String?
+    /// The history row currently being loaded into the engine.
+    @Published private(set) var resumingSessionID: String?
+    /// The saved session the live handle was resumed from. Its earlier
+    /// messages live only in the engine's context, not in `transcript`.
+    @Published private(set) var resumedSession: SessionSummary?
+    private var historyGeneration = 0
+    /// Test seam: reads history from here instead of the engine's store.
+    var historyRootOverride: URL?
 
     static let maxImageBytes = 5 * 1024 * 1024
     static let maxTotalImageBytes = 15 * 1024 * 1024
-    /// How long an open CLI session may sit unused before it is closed.
-    /// The session id stays in memory so a follow-up plan can reattach —
-    /// but Pi runs `--no-session`, so an idle close always means the next
-    /// turn starts from zero. Long enough that closing only happens while
-    /// the operator is truly away.
+    /// How long an open CLI session may sit unused before it is closed. The
+    /// next turn starts a fresh session (the closed one stays on disk and
+    /// can be continued from session history). Long enough that closing
+    /// only happens while the operator is truly away.
     static let idleSessionTimeout: TimeInterval = 60 * 60
     /// Instance override so tests can exercise expiry without waiting the
     /// real timeout. Production reads the constant.
@@ -147,6 +168,15 @@ final class AskSession: ObservableObject {
     private var needsFreshSessionNotice = false
     /// Transcript text for that context break.
     static let sessionBreakNotice = "Previous session expired — starting fresh"
+    /// How long a "Done" pill stays beside the notch before retreating.
+    /// Failures stay until opened; the completion notification covers the
+    /// rest.
+    static let completedPillLifetime: TimeInterval = 6
+    /// Grace after the pointer leaves a hovered "Done" pill.
+    static let completedPillHoverGrace: TimeInterval = 2.5
+    var completedPillLifetimeOverride: TimeInterval?
+    private var pillHideTask: Task<Void, Never>?
+    private var isPillHovered = false
 
     let droidEngine: DroidEngine
     let piEngine: PiEngine
@@ -232,6 +262,35 @@ final class AskSession: ObservableObject {
         }
     }
 
+    /// Whether the collapsed surface (notch pill / floating capsule) shows.
+    var showsCompactPill: Bool {
+        switch phase {
+        case .running: true
+        case .completed, .failed: hasUnseenResult
+        default: false
+        }
+    }
+
+    /// Hovering holds a "Done" pill in place; leaving restarts a short
+    /// countdown.
+    func setPillHovered(_ hovering: Bool) {
+        isPillHovered = hovering
+        if hovering {
+            pillHideTask?.cancel()
+        } else if phase == .completed, hasUnseenResult {
+            schedulePillHide(after: completedPillLifetimeOverride ?? Self.completedPillHoverGrace)
+        }
+    }
+
+    private func schedulePillHide(after delay: TimeInterval) {
+        pillHideTask?.cancel()
+        pillHideTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(delay))
+            guard !Task.isCancelled, let self, !self.isPillHovered, self.phase == .completed else { return }
+            self.hasUnseenResult = false
+        }
+    }
+
     func toggleExpanded() {
         if isExpanded {
             dismiss()
@@ -243,6 +302,8 @@ final class AskSession: ObservableObject {
     func present() {
         isExpanded = true
         isSettingsOpen = false
+        hasUnseenResult = false
+        pillHideTask?.cancel()
         if phase == .idle {
             phase = .composing
         }
@@ -256,6 +317,7 @@ final class AskSession: ObservableObject {
         }
         isExpanded = false
         isSettingsOpen = false
+        isHistoryOpen = false
         if phase == .composing, prompt.isEmpty, images.isEmpty {
             phase = .idle
         }
@@ -284,7 +346,7 @@ final class AskSession: ObservableObject {
     /// wire-steering engines, queue elsewhere); ⌘↩ and the primary button
     /// both land here.
     func submit(_ intent: DeliveryIntent? = nil) {
-        guard canSubmit else { return }
+        guard canSubmit, resumingSessionID == nil else { return }
         if LocalNetworkPermission.shouldPrime {
             // New binary hasn't triggered the system prompt yet. Pause and
             // prime with HUD hidden (AppDelegate already does this for the
@@ -307,7 +369,11 @@ final class AskSession: ObservableObject {
         // instead of letting the new answer masquerade as continuity.
         if needsFreshSessionNotice {
             needsFreshSessionNotice = false
-            if !transcript.isEmpty {
+            // A lost resumed session breaks continuity even with nothing on
+            // screen: the user believes the old context is still loaded.
+            let hadResumedContext = resumedSession != nil
+            resumedSession = nil
+            if !transcript.isEmpty || hadResumedContext {
                 transcript.append(Turn(
                     id: UUID(),
                     question: Self.sessionBreakNotice,
@@ -434,6 +500,12 @@ final class AskSession: ObservableObject {
         }
     }
 
+    /// Drops a client-held queued message before it sends. Steered entries
+    /// are already on the wire and can't be recalled.
+    func removePending(_ id: UUID) {
+        pending.removeAll { $0.id == id && $0.mode == .queued }
+    }
+
     /// Runs when a turn settles. Steered leftovers stop promising delivery
     /// (no ack came); one queued message auto-sends as the next turn —
     /// later ones drain at each subsequent settle.
@@ -512,13 +584,136 @@ final class AskSession: ObservableObject {
         let client = self.engine
         let handle = activeHandle
         retainedSessionID = nil
-        Task { [client] in
-            if let handle {
-                await client.reset(handle)
+        if resumedSession != nil {
+            // A resumed handle relaunches into the same saved session (its
+            // launch arguments or handshake name it), so reset can't give a
+            // clean slate. Retire it; the next turn begins fresh.
+            activeHandle = nil
+            Task { [client] in
+                if let handle {
+                    await client.close(handle)
+                }
+            }
+        } else {
+            Task { [client] in
+                if let handle {
+                    await client.reset(handle)
+                }
             }
         }
         transcript = []
         clearConversationUI()
+    }
+
+    // MARK: Session history
+
+    var canBrowseHistory: Bool {
+        phase != .running && resumingSessionID == nil
+    }
+
+    func openHistory() {
+        guard canBrowseHistory else { return }
+        closeSettings()
+        historyError = nil
+        isHistoryOpen = true
+        reloadHistory()
+    }
+
+    func closeHistory() {
+        isHistoryOpen = false
+        historyError = nil
+        NotificationCenter.default.post(name: .askDroidFocusInput, object: nil)
+    }
+
+    /// Re-reads the current engine's session store off the main actor.
+    /// Overlapping reloads (toggle flips, refresh) keep only the newest.
+    func reloadHistory() {
+        historyGeneration += 1
+        let generation = historyGeneration
+        let engine = settings.engine
+        let workspace = historyIncludesAllWorkspaces ? nil : settings.resolvedWorkingDirectory
+        let root = historyRootOverride
+        isHistoryLoading = true
+        Task { [weak self] in
+            let found = await Task.detached(priority: .userInitiated) {
+                SessionHistory.discover(engine: engine, workspace: workspace, root: root)
+            }.value
+            guard let self, generation == self.historyGeneration else { return }
+            self.history = found
+            self.isHistoryLoading = false
+        }
+    }
+
+    /// Continues a saved session. The live session closes first (one CLI
+    /// per engine); the transcript clears only once the engine confirms the
+    /// load, so a failed pick keeps what's on screen.
+    func resume(_ summary: SessionSummary) {
+        guard summary.isAvailable, summary.engine == settings.engine, canBrowseHistory else { return }
+        resumingSessionID = summary.id
+        historyError = nil
+        let client = self.engine
+        let previous = activeHandle
+        activeHandle = nil
+        idleTimer?.cancel()
+        Task { [weak self, client] in
+            if let previous {
+                await client.close(previous)
+            }
+            guard let self else { return }
+            do {
+                let handle = try await client.resume(summary, settings: self.settings) { [weak self] event in
+                    Task { @MainActor in
+                        self?.handle(event)
+                    }
+                }
+                self.didResume(summary, handle: handle)
+            } catch {
+                self.resumingSessionID = nil
+                self.historyError = error.localizedDescription
+                if previous != nil || self.resumedSession != nil {
+                    self.needsFreshSessionNotice = true
+                }
+                AskLog.line("resume \(summary.engine.rawValue) failed: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    private func didResume(_ summary: SessionSummary, handle: SessionHandle) {
+        activeHandle = handle
+        retainedSessionID = nil
+        needsFreshSessionNotice = false
+        transcript = []
+        clearConversationUI()
+        resumingSessionID = nil
+        resumedSession = summary
+        if summary.title != SessionHistory.untitled {
+            sessionTitle = summary.title
+        }
+        // The saved session already has a name; don't derive a new one
+        // from the next question.
+        didNameSession = true
+        isHistoryOpen = false
+        touchSessionActivity()
+        NotificationCenter.default.post(name: .askDroidFocusInput, object: nil)
+        AskLog.line("resumed \(summary.engine.rawValue) session \(summary.reference)")
+    }
+
+    /// Screenshot seam: sets state that is otherwise only reachable through
+    /// disk IO, a live engine, or a hidden panel.
+    func stageForScreenshot(
+        history: [SessionSummary]? = nil,
+        resumed: SessionSummary? = nil,
+        unseenResult: Bool = false
+    ) {
+        if let history {
+            self.history = history
+            isHistoryOpen = true
+        }
+        if let resumed {
+            resumedSession = resumed
+            sessionTitle = resumed.title
+        }
+        hasUnseenResult = unseenResult
     }
 
     /// Clears the composer without dropping conversation context or history.
@@ -583,9 +778,8 @@ final class AskSession: ObservableObject {
         guard phase != .running else { return }
         activeHandle = nil
         retainedSessionID = await handle.state?.sessionID
-        // The next turn relaunches a fresh CLI with zero prior context (Pi
-        // runs --no-session, so there is nothing to reattach to). Flag it
-        // so the transcript says so.
+        // The next turn launches a fresh CLI with zero prior context. Flag
+        // it so the transcript says so.
         needsFreshSessionNotice = true
         AskLog.line("closing idle session id=\(retainedSessionID ?? "none")")
         let client = self.engine
@@ -689,6 +883,17 @@ final class AskSession: ObservableObject {
             SettingsStore.save(settings)
         }
         NotificationCenter.default.post(name: .askDroidHotkeyChanged, object: settings)
+    }
+
+    /// Re-registers the hotkey as soon as it's recorded, so a conflict shows
+    /// next to the recorder instead of after Save.
+    func applyHotkey() {
+        NotificationCenter.default.post(name: .askDroidHotkeyChanged, object: settings)
+    }
+
+    func resetHotkey() {
+        settings.hotkeyKeyCode = AppSettings.defaultHotkeyKeyCode
+        settings.hotkeyModifiers = AppSettings.defaultHotkeyModifiers
     }
 
     func quit() {
@@ -966,8 +1171,14 @@ final class AskSession: ObservableObject {
     }
 
     private func sessionDidEnd(_ reason: String?) {
+        // nil = we closed it ourselves. Every path that retires a handle on
+        // purpose already let go of it, and the event is delivered async, so
+        // acting on it could drop a newer handle (a resume, a relaunch).
+        guard let reason else { return }
         activeHandle = nil
-        guard let reason else { return } // nil = we closed it ourselves
+        if resumedSession != nil {
+            needsFreshSessionNotice = true
+        }
         AskLog.line("engine session ended: \(reason)")
         if let turnID = currentRunID, phase == .running {
             failTurn(turnID, reason)
@@ -991,6 +1202,7 @@ final class AskSession: ObservableObject {
         pending = []
         expandedTurnIDs = []
         sessionTitle = nil
+        resumedSession = nil
         conversationArchiveBase = nil
         conversationStartedAt = nil
         conversationModel = nil
@@ -1051,6 +1263,15 @@ final class AskSession: ObservableObject {
 
     private func notifyIfCollapsed(success: Bool) {
         guard !isExpanded else { return }
+        hasUnseenResult = true
+        if success {
+            schedulePillHide(after: completedPillLifetimeOverride ?? Self.completedPillLifetime)
+        } else {
+            pillHideTask?.cancel()
+        }
+        // UNUserNotificationCenter throws outside an app bundle (tests,
+        // `swift run`).
+        guard Bundle.main.bundleURL.pathExtension == "app" else { return }
         let content = UNMutableNotificationContent()
         content.title = success ? "AskDroid finished" : "AskDroid failed"
         content.body = success

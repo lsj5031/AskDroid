@@ -171,6 +171,10 @@ struct AppSettings: Equatable, Sendable {
     var hotkeyDisplay: String {
         HotkeyCodec.display(keyCode: hotkeyKeyCode, modifiers: hotkeyModifiers)
     }
+
+    var hasDefaultHotkey: Bool {
+        hotkeyKeyCode == Self.defaultHotkeyKeyCode && hotkeyModifiers == Self.defaultHotkeyModifiers
+    }
 }
 
 enum SettingsStore {
@@ -295,7 +299,36 @@ enum HotkeyCodec {
         case 29: "0"
         case 49: "Space"
         case 36: "Return"
+        case 48: "Tab"
+        case 50: "`"
+        case 43: ","
+        case 53: "Esc"
         default: "Key \(keyCode)"
         }
+    }
+
+    /// Chords a global hotkey would steal from macOS or from every app's
+    /// standard menus (quit, close, clipboard, Spotlight, input source,
+    /// screenshots, lock screen).
+    private static let reserved: Set<[UInt32]> = [
+        [12, command], [13, command], [48, command], [49, command],
+        [8, command], [9, command], [7, command], [6, command],
+        [0, command], [4, command], [46, command], [50, command], [43, command],
+        [49, command | option], [49, control], [49, control | option],
+        [12, command | control], [12, command | shift], [53, command | option],
+        [20, command | shift], [21, command | shift], [23, command | shift],
+    ]
+
+    /// Why a recorded chord can't be the global hotkey, or nil when usable.
+    /// Shift alone doesn't count: it only changes the character being typed.
+    static func problem(keyCode: UInt32, modifiers: UInt32) -> String? {
+        guard modifiers & (command | control | option) != 0 else {
+            return "Add ⌘, ⌃, or ⌥ — a bare key would fire while you type."
+        }
+        let relevant = modifiers & (command | control | option | shift)
+        if reserved.contains([keyCode, relevant]) {
+            return "\(display(keyCode: keyCode, modifiers: modifiers)) belongs to macOS or standard app menus. Choose another."
+        }
+        return nil
     }
 }

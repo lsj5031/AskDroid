@@ -6,5 +6,5 @@ DEST="${1:-$ROOT/docs/screenshots}"
 mkdir -p "$DEST"
 
 cd "$ROOT"
-swift run --skip-update AskDroidScreenshots "$DEST"
+swift run --skip-update AskDroidScreenshots "$DEST" "${@:2}"
 echo "Wrote screenshots to $DEST"

@@ -10,6 +10,8 @@ struct PromptEditor: NSViewRepresentable {
     @Binding var text: String
     var placeholder: String
     var onSubmit: () -> Void
+    /// ⇧⌘↩. Falls back to `onSubmit` when nil.
+    var onSubmitAlternate: (() -> Void)? = nil
     var onPasteImages: () -> Void
     var onFocusChange: (Bool) -> Void
 
@@ -34,6 +36,7 @@ struct PromptEditor: NSViewRepresentable {
         let textView = InputTextView()
         textView.delegate = context.coordinator
         textView.onSubmit = onSubmit
+        textView.onSubmitAlternate = onSubmitAlternate
         textView.onPasteImages = onPasteImages
         textView.onFocusChange = context.coordinator.focusChanged
         textView.placeholder = placeholder
@@ -104,6 +107,7 @@ struct PromptEditor: NSViewRepresentable {
         context.coordinator.onPasteImages = onPasteImages
         context.coordinator.onFocusChange = onFocusChange
         textView.onSubmit = onSubmit
+        textView.onSubmitAlternate = onSubmitAlternate
         textView.onPasteImages = onPasteImages
         textView.onFocusChange = context.coordinator.focusChanged
         textView.placeholder = placeholder
@@ -200,6 +204,7 @@ final class InputScrollView: NSScrollView {
 
 final class InputTextView: NSTextView {
     var onSubmit: (() -> Void)?
+    var onSubmitAlternate: (() -> Void)?
     var onPasteImages: (() -> Void)?
     var onFocusChange: ((Bool) -> Void)?
 
@@ -295,7 +300,11 @@ final class InputTextView: NSTextView {
     override func keyDown(with event: NSEvent) {
         let command = event.modifierFlags.contains(.command)
         if command && (event.keyCode == 36 || event.keyCode == 76) {
-            onSubmit?()
+            if event.modifierFlags.contains(.shift), let onSubmitAlternate {
+                onSubmitAlternate()
+            } else {
+                onSubmit?()
+            }
             return
         }
         super.keyDown(with: event)

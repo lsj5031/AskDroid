@@ -4,11 +4,15 @@ import SwiftUI
 struct HotkeyRecorder: View {
     @Binding var keyCode: UInt32
     @Binding var modifiers: UInt32
+    /// Called with a reason when a pressed chord is refused, and with nil
+    /// once a chord is accepted or recording ends.
+    var onFeedback: (String?) -> Void = { _ in }
     @State private var listening = false
 
     var body: some View {
         Button {
             listening.toggle()
+            onFeedback(nil)
         } label: {
             Text(listening ? "Press a shortcut…" : HotkeyCodec.display(keyCode: keyCode, modifiers: modifiers))
                 .padding(Theme.settingsControlPadding)
@@ -17,7 +21,13 @@ struct HotkeyRecorder: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel("Hotkey")
-        .background(HotkeyCatcher(isActive: $listening, keyCode: $keyCode, modifiers: $modifiers))
+        .accessibilityValue(HotkeyCodec.display(keyCode: keyCode, modifiers: modifiers))
+        .background(HotkeyCatcher(
+            isActive: $listening,
+            keyCode: $keyCode,
+            modifiers: $modifiers,
+            onFeedback: onFeedback
+        ))
     }
 }
 
@@ -25,6 +35,7 @@ private struct HotkeyCatcher: NSViewRepresentable {
     @Binding var isActive: Bool
     @Binding var keyCode: UInt32
     @Binding var modifiers: UInt32
+    var onFeedback: (String?) -> Void
 
     func makeNSView(context: Context) -> CatcherView {
         let view = CatcherView()
@@ -32,13 +43,16 @@ private struct HotkeyCatcher: NSViewRepresentable {
             keyCode = code
             modifiers = mods
             isActive = false
+            onFeedback(nil)
         }
+        view.onReject = { reason in onFeedback(reason) }
         view.onCancel = { isActive = false }
         return view
     }
 
     func updateNSView(_ nsView: CatcherView, context: Context) {
         nsView.isArmed = isActive
+        nsView.onReject = { reason in onFeedback(reason) }
         HotkeyCenter.shared.isRecordingShortcut = isActive
         if isActive {
             nsView.window?.makeFirstResponder(nsView)
@@ -50,6 +64,7 @@ private struct HotkeyCatcher: NSViewRepresentable {
     final class CatcherView: NSView {
         var isArmed = false
         var onCapture: ((UInt32, UInt32) -> Void)?
+        var onReject: ((String) -> Void)?
         var onCancel: (() -> Void)?
 
         override var acceptsFirstResponder: Bool { true }
@@ -69,7 +84,7 @@ private struct HotkeyCatcher: NSViewRepresentable {
                 super.keyDown(with: event)
                 return
             }
-            if event.keyCode == 53 {
+            if event.keyCode == 53, event.modifierFlags.intersection(.deviceIndependentFlagsMask).isDisjoint(with: [.command, .control, .option]) {
                 isArmed = false
                 HotkeyCenter.shared.isRecordingShortcut = false
                 onCancel?()
@@ -82,10 +97,16 @@ private struct HotkeyCatcher: NSViewRepresentable {
             if flags.contains(.control) { mods |= HotkeyCodec.control }
             if flags.contains(.option) { mods |= HotkeyCodec.option }
             if flags.contains(.shift) { mods |= HotkeyCodec.shift }
-            guard mods & (HotkeyCodec.command | HotkeyCodec.control | HotkeyCodec.option) != 0 else { return }
+            let code = UInt32(event.keyCode)
+            // Stay armed on a refusal so the next attempt needs no extra click.
+            if let problem = HotkeyCodec.problem(keyCode: code, modifiers: mods) {
+                NSSound.beep()
+                onReject?(problem)
+                return
+            }
             isArmed = false
             HotkeyCenter.shared.isRecordingShortcut = false
-            onCapture?(UInt32(event.keyCode), mods)
+            onCapture?(code, mods)
         }
     }
 }

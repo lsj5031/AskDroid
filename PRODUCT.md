@@ -25,7 +25,7 @@ Unlike Shortcuts wrappers (ask-pi) it is a real native surface: image paste, liv
 ## Operating Context
 
 - Requires a working `pi` or `droid` CLI (discovered on PATH, then common install locations like mise, Homebrew, ~/.local/bin).
-- Default engine is Pi (`pi --mode rpc --no-session`).
+- Default engine is Pi (`pi --mode rpc`). Pi and Droid persist sessions in their own stores, so AskDroid conversations can be resumed later.
 - For Droid, default autonomy is high (`--auto high`), scoped to a sandboxed working directory; settings may lower it to read-only.
 - Answers land in `~/Library/Application Support/AskDroid/answers` as timestamped Markdown plus any pasted images.
 - The default working directory is `~/Library/Application Support/AskDroid/workspace`, not the user's home folder.
@@ -38,15 +38,16 @@ Confirmed for v1:
 - Notch-only surface (no Dock icon, no menu bar item). `LSUIElement`.
 - Global hotkey (default ⌃⌘D), configurable in Settings via a key recorder. Carbon `RegisterEventHotKey` with an NSEvent-monitor fallback; registration failure is surfaced in the HUD.
 - Dual-engine architecture: Pi (RPC) and Droid (JSON-RPC).
-- One-shot conversation per question.
+- Multi-turn conversation on one live CLI process, with steer / queue while a turn runs.
+- Session history: browse and resume the current engine's saved sessions (per workspace or all), in the session's own folder.
 - Image paste and drag-and-drop (PNG/JPEG/GIF/WebP).
 - Streamed Markdown and thinking tokens in the expanded HUD.
-- Compact notch pill while a run is active and the panel is dismissed.
+- Compact notch pill while a run is active and the panel is dismissed; a finished result lingers briefly (hover holds it), a failure stays until seen.
 - Archive `.md` files, copy-to-clipboard, completion notification.
 - Advanced settings: engine picker, hotkey, model, reasoning superset, autonomy, cwd, answers folder, binary path, launch at login.
 - Real-time JSON-RPC and RPC stdio clients (`pi --mode rpc`, `droid exec --input-format stream-jsonrpc`).
 
-Out of scope for v1: multi-turn chat, menu bar item, HTML session traces, interactive permission prompts (auto-declined).
+Out of scope for v1: replaying resumed history into the HUD transcript, menu bar item, HTML session traces, interactive permission prompts (auto-declined).
 
 ## Brand Commitments
 

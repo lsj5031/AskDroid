@@ -19,7 +19,7 @@ On a notched MacBook the surface uses the real notch size and a Dynamic Island s
 ```
 
 AskDroid is a native Swift/SwiftUI agent app. It speaks JSON-over-stdio directly to the CLI you already have installed on your Mac:
-- **Pi** (`pi --mode rpc --no-session`) — *Default*
+- **Pi** (`pi --mode rpc`) — *Default*
 - **Droid** (`droid exec --input-format stream-jsonrpc --output-format stream-jsonrpc`)
 
 ## What you need
@@ -62,19 +62,23 @@ open dist/AskDroid.app
 ## Use it
 
 1. Press **⌃⌘D** from any app.
-2. Type a question. Paste or drop images. **⌘Return** asks, **Esc** hides.
-3. While the agent works, the HUD streams the answer. Hide it and a compact pill stays beside the notch. Click the pill or press the hotkey to open it again.
+2. Type a question. Paste or drop images. **⌘Return** asks, **Esc** hides. While a turn runs, **⌘Return** steers (Pi) or queues, and **⇧⌘Return** always queues; click × on a queued message to drop it before it sends.
+3. While the agent works, the HUD streams the answer. Hide it and a compact pill stays beside the notch. Click the pill or press the hotkey to open it again. A finished pill shows the run time and fades after a few seconds (hover to keep it); a failure stays until you open the HUD.
 4. Copy the answer (**⌘C** copies the whole answer when it's ready), or open the archived Markdown file.
 
 The HUD sets `NSWindow.sharingType = .none` and hides the compact pill during system screenshots (⌘⇧3 / 4 / 5) and Screenshot.app. A hotkey present still shows the panel. ScreenCaptureKit recorders on macOS 15+ can still see it.
 
 On login-item launch the HUD stays hidden until you press the hotkey. Opening the app from Finder or Spotlight still presents the composer.
 
-The hotkey is configurable in Settings: click the field and press a shortcut (must include ⌘, ⌃, or ⌥). If another app already owns that Carbon hotkey, AskDroid says so.
+The hotkey is configurable in Settings: click the field and press a shortcut (must include ⌘, ⌃, or ⌥). Chords macOS or standard menus already use (⌘Q, ⌘Space, ⇧⌘4, …) are refused on the spot. If another app already owns the hotkey, AskDroid says so under the field; **Reset** returns to ⌃⌘D.
 
-The answer streams token by token, with elapsed time and token counts. Session activity is behind a disclosure:
+To pick up an earlier conversation, click the clock in the HUD header. It lists the current engine's saved sessions (Pi: `~/.pi/agent/sessions`, Droid: `~/.factory/sessions`) for the working directory, or for every folder with **All workspaces**. Choosing one reopens it in its own folder; earlier messages stay in the agent's context rather than on screen. Sessions started from AskDroid show up here too, alongside ones from the terminal.
 
-<img src="docs/screenshots/progress.png" width="560" alt="AskDroid streaming an answer from the notch while the activity log shows session milestones">
+<img src="docs/screenshots/history.png" width="560" alt="AskDroid listing past Pi sessions with title, first prompt, age, message count, and folder">
+
+The answer streams token by token, with elapsed time and token counts. The composer stays open so you can steer or queue a follow-up:
+
+<img src="docs/screenshots/progress.png" width="560" alt="AskDroid streaming an answer from the notch, with Cancel, Copy, and a composer offering Queue and Steer">
 
 When the turn finishes you get the whole answer, a copy button, and a link to the saved file:
 
@@ -122,7 +126,7 @@ To refresh the README captures after a HUD change:
 ./scripts/render-screenshots.sh
 ```
 
-That runs the `AskDroidScreenshots` tool (not the accessory) and writes transparent PNGs into `docs/screenshots/`.
+That runs the `AskDroidScreenshots` tool (not the accessory) and writes transparent PNGs into `docs/screenshots/`. Add `--review` with another folder (`./scripts/render-screenshots.sh /tmp/shots --review`) to also render states that aren't in the README: the Done pill, a resumed session, queued messages, code blocks and tables, and a hotkey error.
 
 ## Why not Shortcuts?
 
@@ -130,7 +134,7 @@ Shortcuts cannot paste images into the agent, cannot stream progress, and start 
 
 ```bash
 # Pi
-pi --mode rpc --no-session
+pi --mode rpc
 
 # Droid
 droid exec --input-format stream-jsonrpc --output-format stream-jsonrpc

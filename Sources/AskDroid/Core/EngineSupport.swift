@@ -14,6 +14,16 @@ protocol EngineClient: AnyObject, Sendable {
         onEvent: @escaping @Sendable (EngineEvent) -> Void
     ) async throws -> SessionHandle
 
+    /// Launch the CLI on a saved session instead of a fresh one. Returns
+    /// only once the engine confirmed the session loaded, so a bad pick
+    /// fails here rather than on the next turn. The process runs in the
+    /// session's own working directory.
+    func resume(
+        _ session: SessionSummary,
+        settings: AppSettings,
+        onEvent: @escaping @Sendable (EngineEvent) -> Void
+    ) async throws -> SessionHandle
+
     /// Run a new turn on an existing session. Returns when the turn settles;
     /// the session stays usable.
     func send(_ request: EngineRequest, turnID: UUID, to handle: SessionHandle) async
@@ -306,6 +316,11 @@ actor EngineSession {
         case closeSession
         /// A steered prompt sent while another turn is streaming.
         case steer
+        /// Droid's `load_session` handshake for a resumed session.
+        case loadSession
+        /// Droid's `update_session_settings`, re-applying AskDroid's
+        /// overrides on a resumed session.
+        case updateSettings
     }
 
     let engine: Engine
@@ -315,6 +330,9 @@ actor EngineSession {
     private(set) var didInitialize = false
     private(set) var didAccept = false
     private(set) var isClosed = false
+    /// Why the initialization handshake was refused (e.g. droid's "Session
+    /// not found"). Readiness waits fail fast on this instead of timing out.
+    private(set) var initializeError: String?
     private(set) var nextRequestID = 1
     private var pendingRequests: [String: RequestKind] = [:]
 
@@ -357,6 +375,10 @@ actor EngineSession {
 
     func markInitialized() {
         didInitialize = true
+    }
+
+    func failInitialize(_ message: String) {
+        if initializeError == nil { initializeError = message }
     }
 
     func markAccepted() {
@@ -608,6 +630,9 @@ actor SessionHandle {
     }
 
     let engine: Engine
+    /// Where the CLI runs. A resumed session runs in its own folder, which
+    /// may differ from the settings' working directory.
+    let workingDirectory: String
 
     private let settings: AppSettings
     private let config: EngineProcessRunner.Configuration
@@ -639,9 +664,11 @@ actor SessionHandle {
         settings: AppSettings,
         sink: @escaping @Sendable (EngineEvent) -> Void,
         config: EngineProcessRunner.Configuration,
+        workingDirectory: String? = nil,
         makeProcess: @escaping @Sendable () async throws -> any ProcessIO
     ) {
         self.engine = engine
+        self.workingDirectory = workingDirectory ?? settings.resolvedWorkingDirectory
         self.settings = settings
         self.sink = sink
         self.config = config
@@ -670,6 +697,16 @@ actor SessionHandle {
         let process = try await makeProcess()
         let state = EngineSession(engine: engine, settings: settings)
         connection = Connection(process: process, state: state)
+        if currentTurn == nil {
+            // stdout routing needs a turn to dispatch against. Without this
+            // placeholder, a handshake response that beats the first turn
+            // (always, for a resume awaited before any send) is dropped.
+            lastTurn = TurnState(
+                turnID: UUID(),
+                request: EngineRequest(prompt: "", images: [], settings: settings),
+                startedAt: Date()
+            )
+        }
         startSupervision(process: process, state: state)
         do {
             try await config.initializeSession(process, state)
@@ -717,7 +754,7 @@ actor SessionHandle {
         }
 
         sink(.activity(turnID, config.initialActivity))
-        sink(.log(turnID, "cwd \(request.settings.resolvedWorkingDirectory)"))
+        sink(.log(turnID, "cwd \(workingDirectory)"))
 
         let turn = TurnState(turnID: turnID, request: request, startedAt: Date())
         currentTurn = turn
@@ -819,6 +856,11 @@ actor SessionHandle {
         let deadline = Date().addingTimeInterval(TimeInterval(config.acceptTimeoutSeconds))
         while !(await config.isInitialAccepted(state)) {
             if await turn.isEnded { return false }
+            if let refusal = await state.initializeError {
+                await turn.mark(error: refusal)
+                await endTurn(turn, .failed)
+                return false
+            }
             if process.readersAreClosed || lastExitStatus != nil { return false }
             if Date() >= deadline {
                 await turn.mark(error: config.acceptTimeoutMessage)
@@ -829,6 +871,28 @@ actor SessionHandle {
             try? await Task.sleep(for: .milliseconds(10))
         }
         return true
+    }
+
+    /// Waits for the initialization handshake outside any turn. Used by
+    /// resume so a session that won't load is reported where it was picked.
+    func awaitReady() async throws {
+        guard let conn = connection else {
+            throw EngineError.failed("Could not start a \(engine.title) session.")
+        }
+        let deadline = Date().addingTimeInterval(TimeInterval(config.acceptTimeoutSeconds))
+        while !(await config.isInitialAccepted(conn.state)) {
+            if let refusal = await conn.state.initializeError {
+                throw EngineError.failed(refusal)
+            }
+            if conn.process.readersAreClosed || lastExitStatus != nil {
+                throw EngineError.failed("\(engine.title) exited before the session loaded.")
+            }
+            if Date() >= deadline {
+                conn.process.terminate()
+                throw EngineError.failed(config.acceptTimeoutMessage)
+            }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
     }
 
     private func timeOut(_ turn: TurnState) async {
@@ -938,7 +1002,13 @@ actor SessionHandle {
             guard let turn = currentTurn ?? lastTurn else { return }
             await config.handleLine(trimmed, process, state, turn, turnEnder)
         } else {
-            guard let turn = currentTurn else { return }
+            guard let turn = currentTurn else {
+                if config.isAuthError(trimmed) {
+                    await state.failInitialize(EngineError.notAuthenticated(engine).localizedDescription)
+                    process.terminate()
+                }
+                return
+            }
             await turn.appendLog(trimmed)
             sink(.log(turn.turnID, trimmed))
             if config.isAuthError(trimmed) {

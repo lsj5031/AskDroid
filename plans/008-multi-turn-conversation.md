@@ -14,6 +14,11 @@
 > `EngineProcessRunner.run`, which Phase 1 restructures. Read "Interaction with
 > plans 002 and 003" before writing code.
 
+> **Superseded in part (session history):** Pi now runs without
+> `--no-session` so AskDroid's own conversations persist and can be resumed
+> from the history overlay (`--session <path>` + `get_state`). Droid resumes via
+> `droid.load_session`. The "keep `--no-session`" rules below are historical.
+
 ## Status
 
 - **Priority**: P1

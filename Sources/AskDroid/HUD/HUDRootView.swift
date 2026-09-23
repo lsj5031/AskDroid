@@ -75,7 +75,7 @@ struct HUDRootView: View {
         Group {
             if session.isExpanded {
                 ExpandedHUD(session: session)
-            } else if session.phase == .running || session.phase == .failed || session.phase == .completed {
+            } else if session.showsCompactPill {
                 CompactPill(session: session)
             } else {
                 Color.clear
@@ -105,9 +105,34 @@ struct CompactPill: View {
             }
         }
         .buttonStyle(.plain)
+        .onHover { session.setPillHovered($0) }
         .accessibilityLabel(session.phase == .failed ? "AskDroid failed" : session.compactTitle)
         .accessibilityHint("Click to open AskDroid")
         .animation(NotchMotion.conversion(reduceMotion: reduceMotion), value: session.phase)
+    }
+
+    /// Live elapsed time while running; once settled, the outcome glyph
+    /// with the turn's duration so the pill answers "how long" at a glance.
+    private var trailingStatus: some View {
+        Group {
+            if session.phase == .running {
+                Text(AnswerArchive.formatDuration(session.elapsed))
+                    .font(.system(size: 11, weight: .medium).monospacedDigit())
+                    .foregroundStyle(Theme.mute)
+            } else {
+                HStack(spacing: 4) {
+                    Image(systemName: session.phase == .failed ? "exclamationmark" : "checkmark")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(session.phase == .failed ? Theme.danger : Theme.success)
+                    if session.phase == .completed, let duration = session.durationText {
+                        Text(duration)
+                            .font(.system(size: 11, weight: .medium).monospacedDigit())
+                            .foregroundStyle(Theme.mute)
+                            .lineLimit(1)
+                    }
+                }
+            }
+        }
     }
 
     private var notchedPill: some View {
@@ -133,17 +158,7 @@ struct CompactPill: View {
                 .allowsHitTesting(false)
                 .accessibilityHidden(true)
 
-            Group {
-                if session.phase == .running {
-                    Text(AnswerArchive.formatDuration(session.elapsed))
-                        .font(.system(size: 11, weight: .medium).monospacedDigit())
-                        .foregroundStyle(Theme.mute)
-                } else {
-                    Image(systemName: session.phase == .failed ? "exclamationmark" : "checkmark")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(session.phase == .failed ? Theme.danger : Theme.success)
-                }
-            }
+            trailingStatus
             .padding(.trailing, 10)
             .frame(width: metrics.compactTrailingWidth, alignment: .trailing)
             .frame(maxHeight: .infinity)
@@ -173,17 +188,7 @@ struct CompactPill: View {
                 .foregroundStyle(Theme.ink)
                 .lineLimit(1)
             Spacer(minLength: 8)
-            Group {
-                if session.phase == .running {
-                    Text(AnswerArchive.formatDuration(session.elapsed))
-                        .font(.system(size: 11, weight: .medium).monospacedDigit())
-                        .foregroundStyle(Theme.mute)
-                } else {
-                    Image(systemName: session.phase == .failed ? "exclamationmark" : "checkmark")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(session.phase == .failed ? Theme.danger : Theme.success)
-                }
-            }
+            trailingStatus
         }
         .padding(.horizontal, 12)
         .frame(width: Theme.pillWidth, height: Theme.pillHeight)
@@ -225,6 +230,8 @@ struct ExpandedHUD: View {
                     SettingsPane(session: session)
                         .padding(20)
                 }
+            } else if session.isHistoryOpen {
+                SessionHistoryPane(session: session)
             } else if showsConversation {
                 conversation
             } else {
@@ -269,6 +276,7 @@ struct ExpandedHUD: View {
             }
         }
         .animation(NotchMotion.conversion(reduceMotion: reduceMotion), value: session.isSettingsOpen)
+        .animation(NotchMotion.conversion(reduceMotion: reduceMotion), value: session.isHistoryOpen)
         .onDrop(of: [.fileURL, .image, .png, .jpeg, .tiff, .gif, UTType.webP], isTargeted: $isDropTargeted) { providers in
             handleDrop(providers)
         }
@@ -283,25 +291,13 @@ struct ExpandedHUD: View {
             StatusDot(phase: session.phase)
                 .padding(.top, 4)
             VStack(alignment: .leading, spacing: 1) {
-                Text(HeaderLines.primary(
-                    isSettingsOpen: session.isSettingsOpen,
-                    newestQuestion: session.transcript.last?.question,
-                    sessionTitle: session.sessionTitle
-                ))
+                Text(headerPrimary)
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(Theme.ink)
                     .lineLimit(1)
                     .truncationMode(.tail)
                     .help(session.transcript.last?.question ?? session.sessionTitle ?? "")
-                if let secondary = HeaderLines.secondary(
-                    isSettingsOpen: session.isSettingsOpen,
-                    phase: session.phase,
-                    activity: session.activity,
-                    newestQuestion: session.transcript.last?.question,
-                    sessionTitle: session.sessionTitle,
-                    hotkeyDisplay: session.settings.hotkeyDisplay,
-                    engineTitle: session.settings.engine.title
-                ) {
+                if let secondary = headerSecondary {
                     Text(secondary)
                         .font(.system(size: 11))
                         .foregroundStyle(Theme.mute)
@@ -310,10 +306,24 @@ struct ExpandedHUD: View {
                 }
             }
             Spacer()
-            IconButton(systemName: session.isSettingsOpen ? "chevron.left" : "gearshape", label: session.isSettingsOpen ? "Back" : "Settings") {
-                if session.isSettingsOpen {
-                    session.closeSettings()
-                } else {
+            if session.isSettingsOpen || session.isHistoryOpen {
+                IconButton(systemName: "chevron.left", label: "Back") {
+                    if session.isSettingsOpen {
+                        session.closeSettings()
+                    } else {
+                        session.closeHistory()
+                    }
+                }
+            } else {
+                IconButton(systemName: "clock.arrow.circlepath", label: "Past sessions") {
+                    session.openHistory()
+                }
+                .disabled(!session.canBrowseHistory)
+                .opacity(session.canBrowseHistory ? 1 : 0.4)
+                .help(session.canBrowseHistory
+                      ? "Continue a past \(session.settings.engine.title) session"
+                      : "Available when the current turn finishes")
+                IconButton(systemName: "gearshape", label: "Settings") {
                     session.isSettingsOpen = true
                 }
             }
@@ -325,9 +335,42 @@ struct ExpandedHUD: View {
         .padding(.vertical, 14)
     }
 
+    private var headerPrimary: String {
+        if session.isHistoryOpen, !session.isSettingsOpen {
+            return "Past \(session.settings.engine.title) sessions"
+        }
+        return HeaderLines.primary(
+            isSettingsOpen: session.isSettingsOpen,
+            newestQuestion: session.transcript.last?.question,
+            sessionTitle: session.sessionTitle
+        )
+    }
+
+    private var headerSecondary: String? {
+        if session.isHistoryOpen, !session.isSettingsOpen {
+            return session.historyIncludesAllWorkspaces
+                ? "Every folder, newest first"
+                : (session.settings.resolvedWorkingDirectory as NSString).abbreviatingWithTildeInPath
+        }
+        return HeaderLines.secondary(
+            isSettingsOpen: session.isSettingsOpen,
+            phase: session.phase,
+            activity: session.activity,
+            newestQuestion: session.transcript.last?.question,
+            sessionTitle: session.sessionTitle,
+            hotkeyDisplay: session.settings.hotkeyDisplay,
+            engineTitle: session.settings.engine.title
+        )
+    }
+
     private var conversation: some View {
         VStack(alignment: .leading, spacing: 0) {
             transcriptBlock
+            // While streaming the panel keeps a fixed reserve; spare height
+            // belongs to the answer (room to stream into) rather than a dead
+            // band under the composer. Settled panels are measured, so this
+            // collapses to zero.
+            Spacer(minLength: 0)
             Divider().overlay(Theme.hairline)
             footer
             composer
@@ -538,8 +581,25 @@ struct ExpandedHUD: View {
         return session.prompt.isEmpty ? "Look at the attached image(s)." : session.prompt
     }
 
+    private func resumedNotice(_ resumed: SessionSummary) -> String {
+        let earlier = resumed.messageCount == 1 ? "1 earlier message stays" : "\(resumed.messageCount) earlier messages stay"
+        return "Continuing a saved session. \(earlier) in \(resumed.engine.title)'s context."
+    }
+
     private var composer: some View {
         VStack(alignment: .leading, spacing: 10) {
+            if let resumed = session.resumedSession, session.transcript.isEmpty {
+                Label {
+                    // The header already carries the title.
+                    Text(resumedNotice(resumed))
+                        .lineLimit(2)
+                } icon: {
+                    Image(systemName: "clock.arrow.circlepath")
+                }
+                .font(.system(size: 11))
+                .foregroundStyle(Theme.mute)
+                .help(resumed.firstPrompt ?? resumed.title)
+            }
             if !session.images.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
@@ -558,6 +618,9 @@ struct ExpandedHUD: View {
                 text: $session.prompt,
                 placeholder: composerPlaceholder,
                 onSubmit: { session.submit() },
+                // ⇧⌘↩ is the secondary action; submit ignores the intent
+                // unless a turn is streaming.
+                onSubmitAlternate: { session.submit(.queue) },
                 onPasteImages: { session.attachFromPasteboard() },
                 onFocusChange: { fieldFocused = $0 }
             )
@@ -567,6 +630,10 @@ struct ExpandedHUD: View {
             }
             .fixedSize(horizontal: false, vertical: true)
             .frame(minHeight: Theme.fieldMinHeight, maxHeight: Theme.fieldMaxHeight)
+            // Without this the flexible frame soaks up spare panel height
+            // (the fixed reserve used while a turn streams) and the field's
+            // chrome balloons to its max around one line of placeholder.
+            .fixedSize(horizontal: false, vertical: true)
             .contentShape(Rectangle())
             // All of the field's chrome (well fill and focus border) lives in
             // SwiftUI, driven by the focus state the AppKit editor reports up.
@@ -579,23 +646,11 @@ struct ExpandedHUD: View {
             if !session.pending.isEmpty {
                 VStack(alignment: .leading, spacing: 4) {
                     ForEach(session.pending) { entry in
-                        HStack(alignment: .firstTextBaseline, spacing: 6) {
-                            Text(entry.mode == .steering ? "Steering…" : "Queued · after this turn")
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(entry.mode == .steering ? Theme.accent : Theme.mute)
-                            Text(entry.text)
-                                .font(.system(size: 12))
-                                .foregroundStyle(Theme.mute)
-                                .lineLimit(1)
-                                .truncationMode(.tail)
+                        PendingMessageRow(entry: entry) {
+                            session.removePending(entry.id)
                         }
-                        .help(entry.mode == .steering
-                              ? "Injected into the turn in progress"
-                              : "Sends automatically when the current turn finishes")
                     }
                 }
-                .accessibilityElement(children: .combine)
-                .accessibilityLabel("Pending messages: \(session.pending.map(\.text).joined(separator: ", "))")
             }
 
             if let notice = session.notice {
@@ -616,7 +671,9 @@ struct ExpandedHUD: View {
                 if session.phase == .running, session.engine.steersOnWire {
                     Button("Queue") { session.submit(.queue) }
                         .buttonStyle(GhostButtonStyle())
-                        .help("Hold this and send it as the next turn")
+                        .disabled(!session.canSubmit)
+                        .keyboardShortcut(.return, modifiers: [.command, .shift])
+                        .help("Hold this and send it as the next turn (⇧⌘↩)")
                 }
                 Button(primarySendLabel) { session.submit() }
                     .buttonStyle(PrimaryButtonStyle())
@@ -645,10 +702,10 @@ struct ExpandedHUD: View {
         switch session.phase {
         case .running:
             session.engine.steersOnWire
-                ? "Inject into the turn in progress"
-                : "Hold this and send it as the next turn"
+                ? "Inject into the turn in progress (⌘↩)"
+                : "Hold this and send it as the next turn (⌘↩)"
         default:
-            "Send"
+            "Send (⌘↩)"
         }
     }
 
@@ -935,6 +992,45 @@ struct CollapsedTurnRow: View {
         case .interrupted: "Interrupted"
         case .running: "Running"
         }
+    }
+}
+
+/// One message waiting on the running turn. Queued entries are still held
+/// client-side, so they get a remove control; steered ones are already on
+/// the wire.
+struct PendingMessageRow: View {
+    let entry: PendingMessage
+    var onRemove: () -> Void
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 6) {
+            Text(entry.mode == .steering ? "Steering…" : "Queued · after this turn")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(entry.mode == .steering ? Theme.accent : Theme.mute)
+            Text(entry.text)
+                .font(.system(size: 12))
+                .foregroundStyle(Theme.mute)
+                .lineLimit(1)
+                .truncationMode(.tail)
+            if entry.mode == .queued {
+                Spacer(minLength: 4)
+                Button(action: onRemove) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(Theme.mute)
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Remove queued message")
+                .help("Remove queued message")
+            }
+        }
+        .help(entry.mode == .steering
+              ? "Injected into the turn in progress"
+              : "Sends automatically when the current turn finishes")
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("\(entry.mode == .steering ? "Steering" : "Queued"): \(entry.text)")
     }
 }
 

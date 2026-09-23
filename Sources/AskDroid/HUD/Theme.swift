@@ -38,6 +38,10 @@ enum Theme {
     static let settingsControlPadding: CGFloat = 8
 
     static let settingsContentHeight: CGFloat = 720
+    /// Pre-measurement reserve for the history overlay; once laid out the
+    /// panel hugs the list, which scrolls past `historyListMaxHeight`.
+    static let historyContentHeight: CGFloat = 480
+    static let historyListMaxHeight: CGFloat = 360
     /// Pre-measurement composer reserve; tracks the tightened field chrome
     /// (40 pt min field + footer meta) so the transient frame isn't oversized.
     static let composerContentHeight: CGFloat = 168

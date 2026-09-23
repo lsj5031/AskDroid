@@ -722,13 +722,25 @@ private final class MockProcess: DroidProcessIO, @unchecked Sendable {
 }
 
 private final class MockLauncher: DroidProcessLaunching, @unchecked Sendable {
+    struct Launch {
+        let arguments: [String]
+        let cwd: String
+    }
+
     private let lock = NSLock()
     private var storage: [MockProcess] = []
+    private var launchStorage: [Launch] = []
 
     var processes: [MockProcess] {
         lock.lock()
         defer { lock.unlock() }
         return storage
+    }
+
+    var launches: [Launch] {
+        lock.lock()
+        defer { lock.unlock() }
+        return launchStorage
     }
 
     var count: Int {
@@ -741,6 +753,7 @@ private final class MockLauncher: DroidProcessLaunching, @unchecked Sendable {
         let process = MockProcess()
         lock.lock()
         storage.append(process)
+        launchStorage.append(Launch(arguments: arguments, cwd: cwd))
         lock.unlock()
         return process
     }
@@ -3165,5 +3178,554 @@ final class PromptEditorTests: XCTestCase {
             scroll.invalidationCount, 1,
             "resetEditor never re-reported the field's ideal size"
         )
+    }
+}
+
+// MARK: - Hotkey validation
+
+final class HotkeyValidationTests: XCTestCase {
+    private let command = HotkeyCodec.command
+    private let shift = HotkeyCodec.shift
+    private let option = HotkeyCodec.option
+    private let control = HotkeyCodec.control
+
+    func testBareAndShiftOnlyChordsAreRejected() {
+        XCTAssertNotNil(HotkeyCodec.problem(keyCode: 2, modifiers: 0))
+        XCTAssertNotNil(HotkeyCodec.problem(keyCode: 2, modifiers: shift))
+    }
+
+    func testSystemChordsAreRejected() {
+        XCTAssertNotNil(HotkeyCodec.problem(keyCode: 12, modifiers: command), "⌘Q")
+        XCTAssertNotNil(HotkeyCodec.problem(keyCode: 49, modifiers: command), "⌘Space")
+        XCTAssertNotNil(HotkeyCodec.problem(keyCode: 21, modifiers: command | shift), "⇧⌘4")
+        XCTAssertNotNil(HotkeyCodec.problem(keyCode: 9, modifiers: command), "⌘V")
+    }
+
+    func testUsableChordsAreAccepted() {
+        XCTAssertNil(HotkeyCodec.problem(keyCode: 2, modifiers: control | command), "⌃⌘D")
+        XCTAssertNil(HotkeyCodec.problem(keyCode: 12, modifiers: option | command), "⌥⌘Q")
+        let defaults = AppSettings.default
+        XCTAssertNil(HotkeyCodec.problem(keyCode: defaults.hotkeyKeyCode, modifiers: defaults.hotkeyModifiers))
+        XCTAssertTrue(defaults.hasDefaultHotkey)
+    }
+}
+
+// MARK: - Session history discovery
+
+final class SessionHistoryTests: XCTestCase {
+    private var root: URL!
+    private var workspaceA: URL!
+    private var workspaceB: URL!
+
+    override func setUpWithError() throws {
+        let base = FileManager.default.temporaryDirectory.appendingPathComponent("AskDroidHistory-\(UUID().uuidString)")
+        root = base.appendingPathComponent("sessions", isDirectory: true)
+        workspaceA = base.appendingPathComponent("WorkspaceA", isDirectory: true)
+        workspaceB = base.appendingPathComponent("WorkspaceB", isDirectory: true)
+        for url in [root!, workspaceA!, workspaceB!] {
+            try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        }
+    }
+
+    override func tearDown() {
+        try? FileManager.default.removeItem(at: root.deletingLastPathComponent())
+        super.tearDown()
+    }
+
+    @discardableResult
+    private func write(_ lines: [String], to relative: String, modified: Date = Date()) throws -> URL {
+        let url = root.appendingPathComponent(relative)
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try (lines.joined(separator: "\n") + "\n").write(to: url, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.modificationDate: modified], ofItemAtPath: url.path)
+        return url
+    }
+
+    private func piHeader(cwd: URL) -> String {
+        #"{"type":"session","version":3,"id":"\#(UUID().uuidString)","timestamp":"2025-01-01T00:00:00Z","cwd":"\#(cwd.path)"}"#
+    }
+
+    private func piMessage(_ role: String, _ text: String) -> String {
+        #"{"type":"message","id":"\#(UUID().uuidString)","message":{"role":"\#(role)","content":[{"type":"text","text":"\#(text)"}]}}"#
+    }
+
+    private func droidHeader(cwd: URL, title: String? = nil, parent: String? = nil) -> String {
+        var fields = [#""type":"session_start""#, #""id":"x""#, #""cwd":"\#(cwd.path)""#]
+        if let title { fields.append(#""title":"\#(title)""#) }
+        if let parent { fields.append(#""callingSessionId":"\#(parent)""#) }
+        return "{" + fields.joined(separator: ",") + "}"
+    }
+
+    private func droidMessage(_ role: String, _ blocks: [String], visibility: String? = nil) -> String {
+        let content = blocks.map { #"{"type":"text","text":"\#($0)"}"# }.joined(separator: ",")
+        let visibilityField = visibility.map { #","visibility":"\#($0)""# } ?? ""
+        return #"{"type":"message","id":"m","message":{"role":"\#(role)","content":[\#(content)]\#(visibilityField)}}"#
+    }
+
+    func testPiSummaryUsesLatestNameAndSurvivesCorruptLines() throws {
+        let url = try write([
+            piHeader(cwd: workspaceA),
+            piMessage("user", "  hello\\n  there "),
+            "{not json",
+            #"{"type":"session_info","name":"First name"}"#,
+            piMessage("assistant", "hi"),
+            #"{"type":"session_info","name":"Renamed"}"#,
+        ], to: "--a--/2025_one.jsonl")
+
+        let found = SessionHistory.discover(engine: .pi, workspace: nil, root: root)
+        XCTAssertEqual(found.count, 1)
+        let summary = try XCTUnwrap(found.first)
+        XCTAssertEqual(URL(fileURLWithPath: summary.reference).resolvingSymlinksInPath(), url.resolvingSymlinksInPath())
+        XCTAssertEqual(summary.title, "Renamed")
+        XCTAssertEqual(summary.firstPrompt, "hello there")
+        XCTAssertEqual(summary.messageCount, 2)
+        XCTAssertTrue(summary.isAvailable)
+        XCTAssertEqual(summary.id, "pi:\(summary.reference)")
+    }
+
+    func testPiWorkspaceFilterAndUntitledFallback() throws {
+        try write([piHeader(cwd: workspaceA), piMessage("user", "in A")], to: "--a--/one.jsonl")
+        try write([piHeader(cwd: workspaceB), piMessage("assistant", "unprompted")], to: "--b--/two.jsonl")
+        try write([piHeader(cwd: workspaceB)], to: "--b--/empty.jsonl")
+
+        let inA = SessionHistory.discover(engine: .pi, workspace: workspaceA.path + "/", root: root)
+        XCTAssertEqual(inA.map(\.title), ["in A"])
+
+        let inB = SessionHistory.discover(engine: .pi, workspace: workspaceB.path, root: root)
+        XCTAssertEqual(inB.map(\.title), [SessionHistory.untitled], "empty sessions are hidden")
+        XCTAssertEqual(inB.first?.messageCount, 1)
+    }
+
+    func testDroidSkipsArchivedSubagentAndHiddenMessages() throws {
+        let visible = UUID().uuidString.lowercased()
+        try write([
+            droidHeader(cwd: workspaceA),
+            droidMessage("user", ["<system-reminder>injected</system-reminder>", "real question"], visibility: "both"),
+            droidMessage("user", ["tool noise"], visibility: "llm_only"),
+            droidMessage("assistant", ["answer"]),
+        ], to: "-a/\(visible).jsonl")
+
+        let archived = UUID().uuidString.lowercased()
+        try write([
+            droidHeader(cwd: workspaceA, title: "Archived"),
+            droidMessage("user", ["old"], visibility: "both"),
+        ], to: "-a/\(archived).jsonl")
+        try #"{"archivedAt":"2025-01-01T00:00:00Z"}"#.write(
+            to: root.appendingPathComponent("-a/\(archived).settings.json"), atomically: true, encoding: .utf8
+        )
+        try write([
+            droidHeader(cwd: workspaceA, title: "Child", parent: visible),
+            droidMessage("user", ["subtask"], visibility: "both"),
+        ], to: "-a/\(UUID().uuidString).jsonl")
+
+        let found = SessionHistory.discover(engine: .droid, workspace: nil, root: root)
+        XCTAssertEqual(found.count, 1)
+        let summary = try XCTUnwrap(found.first)
+        XCTAssertEqual(summary.reference, visible)
+        XCTAssertEqual(summary.title, "real question", "untitled droid sessions fall back to the typed prompt")
+        XCTAssertEqual(summary.firstPrompt, "real question")
+        XCTAssertEqual(summary.messageCount, 2)
+    }
+
+    func testDroidHeaderTitleWins() throws {
+        try write([
+            droidHeader(cwd: workspaceA, title: "Plan the trip"),
+            droidMessage("user", ["where to?"], visibility: "both"),
+        ], to: "-a/\(UUID().uuidString).jsonl")
+        XCTAssertEqual(SessionHistory.discover(engine: .droid, workspace: nil, root: root).first?.title, "Plan the trip")
+    }
+
+    func testDroidPlaceholderTitleFallsBackToPrompt() throws {
+        try write([
+            droidHeader(cwd: workspaceA, title: "New Session"),
+            droidMessage("user", ["what changed?"], visibility: "both"),
+        ], to: "-a/\(UUID().uuidString).jsonl")
+        XCTAssertEqual(SessionHistory.discover(engine: .droid, workspace: nil, root: root).first?.title, "what changed?")
+    }
+
+    func testDiscoverSortsNewestFirstAndHonorsLimit() throws {
+        let now = Date()
+        try write([piHeader(cwd: workspaceA), piMessage("user", "old")], to: "--a--/old.jsonl", modified: now.addingTimeInterval(-300))
+        try write([piHeader(cwd: workspaceB), piMessage("user", "new")], to: "--b--/new.jsonl", modified: now)
+        try write([piHeader(cwd: workspaceA), piMessage("user", "mid")], to: "--a--/mid.jsonl", modified: now.addingTimeInterval(-60))
+
+        let all = SessionHistory.discover(engine: .pi, workspace: nil, root: root)
+        XCTAssertEqual(all.map(\.title), ["new", "mid", "old"])
+        let limited = SessionHistory.discover(engine: .pi, workspace: nil, root: root, limit: 2)
+        XCTAssertEqual(limited.map(\.title), ["new", "mid"])
+    }
+
+    func testMissingFolderIsUnavailableAndNotCreated() throws {
+        let missing = root.deletingLastPathComponent().appendingPathComponent("Gone", isDirectory: true)
+        try write([piHeader(cwd: missing), piMessage("user", "stale")], to: "--gone--/s.jsonl")
+
+        let summary = try XCTUnwrap(SessionHistory.discover(engine: .pi, workspace: nil, root: root).first)
+        XCTAssertFalse(summary.isAvailable)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: missing.path), "discovery must not create folders")
+    }
+
+    func testNormalizedPathFoldsCaseSymlinksAndTrailingSlash() {
+        let expected = SessionHistory.normalizedPath(workspaceA.path)
+        XCTAssertEqual(SessionHistory.normalizedPath(workspaceA.path + "/"), expected)
+        XCTAssertEqual(SessionHistory.normalizedPath("/private" + workspaceA.path), expected)
+        XCTAssertEqual(SessionHistory.normalizedPath(workspaceA.path.uppercased()), expected)
+    }
+}
+
+// MARK: - Engine resume
+
+private func requestID(_ process: MockProcess, containing needle: String) -> String? {
+    guard let line = process.written.first(where: { $0.contains(needle) }),
+          let object = (try? JSONSerialization.jsonObject(with: Data(line.utf8))) as? [String: Any]
+    else { return nil }
+    if let id = object["id"] as? String { return id }
+    return (object["id"] as? Int).map(String.init)
+}
+
+final class EngineResumeTests: XCTestCase {
+    private var scratch: URL!
+
+    override func setUpWithError() throws {
+        scratch = FileManager.default.temporaryDirectory.appendingPathComponent("AskDroidResume-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: scratch.appendingPathComponent("project"), withIntermediateDirectories: true)
+    }
+
+    override func tearDown() {
+        try? FileManager.default.removeItem(at: scratch)
+        super.tearDown()
+    }
+
+    private func settings(_ engine: Engine) -> AppSettings {
+        var s = AppSettings.default
+        s.engine = engine
+        s.piPath = "/tmp/pi"
+        s.droidPath = "/tmp/droid"
+        s.answersDirectory = scratch.appendingPathComponent("answers").path
+        s.workingDirectory = scratch.appendingPathComponent("fresh").path
+        return s
+    }
+
+    private func summary(_ engine: Engine, reference: String) -> SessionSummary {
+        SessionSummary(
+            engine: engine,
+            reference: reference,
+            title: "Saved",
+            firstPrompt: "earlier",
+            lastActivity: Date(),
+            workingDirectory: scratch.appendingPathComponent("project").path,
+            messageCount: 4,
+            isAvailable: true
+        )
+    }
+
+    private func completedModels(_ box: EventBox) -> [String?] {
+        box.snapshot().compactMap { event -> String?? in
+            if case .completed(_, let result) = event { return .some(result.model) }
+            return nil
+        }
+    }
+
+    func testPiPersistsSessionsAndResumesWithSessionFlag() {
+        let fresh = PiEngine.arguments(from: settings(.pi))
+        XCTAssertFalse(fresh.contains("--no-session"))
+        XCTAssertFalse(fresh.contains("--session"))
+        let resumed = PiEngine.arguments(from: settings(.pi), sessionPath: "/s/one.jsonl")
+        XCTAssertEqual(Array(resumed.prefix(4)), ["--mode", "rpc", "--session", "/s/one.jsonl"])
+    }
+
+    func testPiResumeLoadsSessionInItsFolder() async throws {
+        let launcher = MockLauncher()
+        let engine = PiEngine(launcher: launcher, fileExists: { _ in true })
+        let box = EventBox()
+        let settings = settings(.pi)
+        let saved = summary(.pi, reference: "/sessions/saved.jsonl")
+
+        let resuming = Task.detached {
+            try await engine.resume(saved, settings: settings, onEvent: box.recorder())
+        }
+        await waitForProcesses(launcher, count: 1)
+        let process = launcher.processes[0]
+        _ = await waitForWritten(process, contains: "get_state")
+        let stateID = try XCTUnwrap(requestID(process, containing: "get_state"))
+        process.feedStdout(#"{"id":"\#(stateID)","type":"response","command":"get_state","success":true,"data":{"model":{"id":"claude-x","provider":"anthropic"}}}"#)
+        let handle = try await resuming.value
+
+        let launch = launcher.launches[0]
+        XCTAssertEqual(Array(launch.arguments.prefix(4)), ["--mode", "rpc", "--session", saved.reference])
+        XCTAssertEqual(launch.cwd, saved.workingDirectory)
+
+        let send = Task.detached {
+            await engine.send(EngineRequest(prompt: "next", images: [], settings: settings), turnID: UUID(), to: handle)
+        }
+        _ = await waitForWritten(process, contains: #""type":"prompt""#)
+        let promptID = try XCTUnwrap(requestID(process, containing: #""type":"prompt""#))
+        process.feedStdout(#"{"id":"\#(promptID)","type":"response","command":"prompt","success":true}"#)
+        process.feedStdout(#"{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"continued"}}"#)
+        process.feedStdout(#"{"type":"agent_settled"}"#)
+        await send.value
+
+        XCTAssertEqual(completedModels(box), ["claude-x"])
+        await engine.close(handle)
+    }
+
+    func testPiResumeRefusesMissingSessionFile() async {
+        let launcher = MockLauncher()
+        let engine = PiEngine(launcher: launcher, fileExists: { !$0.hasSuffix("gone.jsonl") })
+        do {
+            _ = try await engine.resume(summary(.pi, reference: "/sessions/gone.jsonl"), settings: settings(.pi)) { _ in }
+            XCTFail("resuming a missing Pi session must throw")
+        } catch {}
+        XCTAssertEqual(launcher.count, 0, "Pi would create a new session for a missing path")
+    }
+
+    func testPiFailedLoadThrowsAndNextBeginIsFresh() async throws {
+        let launcher = MockLauncher()
+        let engine = PiEngine(launcher: launcher, fileExists: { _ in true })
+        let settings = settings(.pi)
+        let saved = summary(.pi, reference: "/sessions/broken.jsonl")
+
+        let resuming = Task.detached {
+            try await engine.resume(saved, settings: settings) { _ in }
+        }
+        await waitForProcesses(launcher, count: 1)
+        let process = launcher.processes[0]
+        _ = await waitForWritten(process, contains: "get_state")
+        let stateID = try XCTUnwrap(requestID(process, containing: "get_state"))
+        process.feedStdout(#"{"id":"\#(stateID)","type":"response","command":"get_state","success":false,"error":"bad session"}"#)
+        do {
+            _ = try await resuming.value
+            XCTFail("a refused get_state must fail the resume")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("bad session"), error.localizedDescription)
+        }
+
+        let handle = try await engine.begin(settings: settings) { _ in }
+        XCTAssertEqual(launcher.count, 2)
+        XCTAssertFalse(launcher.launches[1].arguments.contains("--session"))
+        XCTAssertEqual(launcher.launches[1].cwd, settings.resolvedWorkingDirectory)
+        await engine.close(handle)
+    }
+
+    func testDroidResumeLoadsSessionAndReappliesOverrides() async throws {
+        let launcher = MockLauncher()
+        let engine = DroidEngine(launcher: launcher, fileExists: { _ in true })
+        let box = EventBox()
+        let settings = settings(.droid)
+        let saved = summary(.droid, reference: "abc-123")
+
+        let resuming = Task.detached {
+            try await engine.resume(saved, settings: settings, onEvent: box.recorder())
+        }
+        await waitForProcesses(launcher, count: 1)
+        let process = launcher.processes[0]
+        _ = await waitForWritten(process, contains: "droid.load_session")
+        let written = process.written.joined()
+        XCTAssertTrue(written.contains(#""sessionId":"abc-123""#))
+        XCTAssertFalse(written.contains("initialize_session"), "resume must not start a new session")
+        let loadID = try XCTUnwrap(requestID(process, containing: "droid.load_session"))
+        process.feedStdout(#"{"jsonrpc":"2.0","id":"\#(loadID)","result":{"settings":{"modelId":"claude-opus"},"session":{"messages":[]}}}"#)
+        let handle = try await resuming.value
+
+        XCTAssertEqual(launcher.launches[0].cwd, saved.workingDirectory)
+        let sawOverrides = await waitForWritten(process, contains: "droid.update_session_settings")
+        XCTAssertTrue(sawOverrides, "AskDroid's autonomy must be re-applied to the loaded session")
+        XCTAssertTrue(process.written.joined().contains("autonomyLevel"))
+
+        let send = Task.detached {
+            await engine.send(EngineRequest(prompt: "next", images: [], settings: settings), turnID: UUID(), to: handle)
+        }
+        _ = await waitForWritten(process, contains: "add_user_message")
+        process.feedStdout(#"{"jsonrpc":"2.0","method":"droid.session_notification","params":{"type":"assistant_text_delta","textDelta":"continued"}}"#)
+        process.feedStdout(#"{"jsonrpc":"2.0","method":"droid.session_notification","params":{"type":"agent_turn_completed","reason":"completed","durationMs":5}}"#)
+        await send.value
+
+        XCTAssertEqual(completedModels(box), ["claude-opus"])
+        await engine.close(handle)
+    }
+
+    func testDroidUnknownSessionFailsResume() async throws {
+        let launcher = MockLauncher()
+        let engine = DroidEngine(launcher: launcher, fileExists: { _ in true })
+        let settings = settings(.droid)
+        let missing = summary(.droid, reference: "missing")
+
+        let resuming = Task.detached {
+            try await engine.resume(missing, settings: settings) { _ in }
+        }
+        await waitForProcesses(launcher, count: 1)
+        let process = launcher.processes[0]
+        _ = await waitForWritten(process, contains: "droid.load_session")
+        let loadID = try XCTUnwrap(requestID(process, containing: "droid.load_session"))
+        process.feedStdout(#"{"jsonrpc":"2.0","id":"\#(loadID)","error":{"code":-32004,"message":"Session not found"}}"#)
+        do {
+            _ = try await resuming.value
+            XCTFail("an unknown session id must fail the resume")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("Session not found"), error.localizedDescription)
+        }
+        let terminated = await waitFor { process.terminated }
+        XCTAssertTrue(terminated, "a failed resume must not leave the CLI running")
+    }
+}
+
+// MARK: - HUD session features (queue removal, pill, history)
+
+extension AskSessionTests {
+    func testRemovePendingDropsQueuedMessageBeforeItSends() async {
+        let launcher = MockLauncher()
+        let session = makeSession(launcher: launcher)
+        session.isExpanded = true
+        session.prompt = "first"
+        session.submit()
+
+        _ = await waitFor { launcher.count >= 1 }
+        let process = launcher.processes[0]
+        feedDroidInit(process)
+        _ = await waitForWritten(process, contains: "add_user_message")
+
+        session.prompt = "never mind"
+        session.submit()
+        let queued = try? XCTUnwrap(session.pending.first)
+        XCTAssertEqual(queued?.mode, .queued)
+        session.removePending(queued!.id)
+        XCTAssertTrue(session.pending.isEmpty)
+
+        feedDroidTurn(process, delta: "done")
+        _ = await waitForSession { session.transcript.first?.status == .completed }
+        try? await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(writtenCount(process, containing: "add_user_message"), 1, "removed message still sent")
+        XCTAssertEqual(session.transcript.count, 1)
+    }
+
+    func testCompletedPillAutoHidesPausesOnHoverAndFailuresPersist() async {
+        let launcher = MockLauncher()
+        let session = makeSession(launcher: launcher)
+        session.completedPillLifetimeOverride = 0.3
+        session.isExpanded = true
+        session.prompt = "first"
+        session.submit()
+        session.isExpanded = false
+        XCTAssertTrue(session.showsCompactPill, "running pill must show")
+
+        _ = await waitFor { launcher.count >= 1 }
+        let process = launcher.processes[0]
+        feedDroidInit(process)
+        _ = await waitForWritten(process, contains: "add_user_message")
+        feedDroidTurn(process, delta: "done")
+        let unseen = await waitForSession { session.hasUnseenResult }
+        XCTAssertTrue(unseen)
+        session.setPillHovered(true)
+        XCTAssertTrue(session.showsCompactPill)
+
+        try? await Task.sleep(for: .milliseconds(600))
+        XCTAssertTrue(session.showsCompactPill, "hovering must hold the Done pill")
+        session.setPillHovered(false)
+        let hid = await waitForSession { !session.showsCompactPill }
+        XCTAssertTrue(hid, "Done pill never auto-hid")
+
+        session.prompt = "second"
+        session.submit()
+        _ = await waitForSession { writtenCount(process, containing: "add_user_message") >= 2 }
+        feedDroidTurn(process, delta: nil, reason: "error")
+        _ = await waitForSession { session.phase == .failed }
+        XCTAssertTrue(session.showsCompactPill)
+        try? await Task.sleep(for: .milliseconds(600))
+        XCTAssertTrue(session.showsCompactPill, "a failure must wait for the user")
+
+        session.present()
+        XCTAssertFalse(session.hasUnseenResult)
+    }
+
+    func testResetHotkeyRestoresDefault() {
+        let session = makeSession(launcher: MockLauncher())
+        session.settings.hotkeyKeyCode = 2
+        session.settings.hotkeyModifiers = HotkeyCodec.control | HotkeyCodec.command
+        session.resetHotkey()
+        XCTAssertTrue(session.settings.hasDefaultHotkey)
+    }
+
+    private func makeDroidHistory() throws -> (root: URL, cwd: URL, id: String) {
+        let base = FileManager.default.temporaryDirectory.appendingPathComponent("AskDroidHistoryUI-\(UUID().uuidString)")
+        let root = base.appendingPathComponent("sessions", isDirectory: true)
+        let cwd = base.appendingPathComponent("Project", isDirectory: true)
+        try FileManager.default.createDirectory(at: root.appendingPathComponent("-project"), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: cwd, withIntermediateDirectories: true)
+        let id = UUID().uuidString.lowercased()
+        let lines = [
+            #"{"type":"session_start","id":"\#(id)","title":"Pelican research","cwd":"\#(cwd.path)"}"#,
+            #"{"type":"message","id":"m1","message":{"role":"user","content":[{"type":"text","text":"what is a pelican?"}],"visibility":"both"}}"#,
+        ]
+        try (lines.joined(separator: "\n") + "\n").write(
+            to: root.appendingPathComponent("-project/\(id).jsonl"), atomically: true, encoding: .utf8
+        )
+        return (root, cwd, id)
+    }
+
+    func testResumeFromHistoryContinuesSavedDroidSession() async throws {
+        let fixture = try makeDroidHistory()
+        defer { try? FileManager.default.removeItem(at: fixture.root.deletingLastPathComponent()) }
+        let launcher = MockLauncher()
+        let session = makeSession(launcher: launcher)
+        session.isExpanded = true
+        session.historyRootOverride = fixture.root
+        session.historyIncludesAllWorkspaces = true
+        session.openHistory()
+        XCTAssertTrue(session.isHistoryOpen)
+        let loaded = await waitForSession { !session.history.isEmpty }
+        XCTAssertTrue(loaded, "history never listed the saved session")
+        let saved = session.history[0]
+        XCTAssertEqual(saved.reference, fixture.id)
+        XCTAssertEqual(saved.title, "Pelican research")
+
+        session.resume(saved)
+        XCTAssertFalse(session.canBrowseHistory, "history stays locked while a resume is loading")
+        _ = await waitFor { launcher.count >= 1 }
+        let process = launcher.processes[0]
+        _ = await waitForWritten(process, contains: "droid.load_session")
+        XCTAssertEqual(launcher.launches[0].cwd, fixture.cwd.path)
+        let loadID = try XCTUnwrap(requestID(process, containing: "droid.load_session"))
+        process.feedStdout(#"{"jsonrpc":"2.0","id":"\#(loadID)","result":{"settings":{"modelId":"gpt-5"}}}"#)
+
+        let resumed = await waitForSession { session.resumedSession != nil }
+        XCTAssertTrue(resumed, "resume never completed")
+        XCTAssertFalse(session.isHistoryOpen)
+        XCTAssertNil(session.resumingSessionID)
+        XCTAssertEqual(session.sessionTitle, "Pelican research")
+        XCTAssertTrue(session.transcript.isEmpty)
+
+        session.prompt = "and its wingspan?"
+        session.submit()
+        _ = await waitForWritten(process, contains: "add_user_message")
+        feedDroidTurn(process, delta: "about three metres")
+        _ = await waitForSession { session.transcript.first?.status == .completed }
+        XCTAssertEqual(session.transcript.count, 1)
+        XCTAssertEqual(session.transcript[0].answer, "about three metres")
+        XCTAssertEqual(launcher.count, 1, "the follow-up must ride the resumed CLI")
+    }
+
+    func testFailedResumeKeepsHistoryOpenWithError() async throws {
+        let fixture = try makeDroidHistory()
+        defer { try? FileManager.default.removeItem(at: fixture.root.deletingLastPathComponent()) }
+        let launcher = MockLauncher()
+        let session = makeSession(launcher: launcher)
+        session.isExpanded = true
+        session.historyRootOverride = fixture.root
+        session.historyIncludesAllWorkspaces = true
+        session.openHistory()
+        _ = await waitForSession { !session.history.isEmpty }
+
+        session.resume(session.history[0])
+        _ = await waitFor { launcher.count >= 1 }
+        let process = launcher.processes[0]
+        _ = await waitForWritten(process, contains: "droid.load_session")
+        let loadID = try XCTUnwrap(requestID(process, containing: "droid.load_session"))
+        process.feedStdout(#"{"jsonrpc":"2.0","id":"\#(loadID)","error":{"code":-32004,"message":"Session not found"}}"#)
+
+        let failed = await waitForSession { session.historyError != nil }
+        XCTAssertTrue(failed, "resume failure never surfaced")
+        XCTAssertTrue(session.isHistoryOpen)
+        XCTAssertNil(session.resumedSession)
+        XCTAssertNil(session.resumingSessionID)
+        XCTAssertTrue(session.canBrowseHistory)
     }
 }

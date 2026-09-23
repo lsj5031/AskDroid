@@ -2,6 +2,7 @@ import SwiftUI
 
 struct SettingsPane: View {
     @ObservedObject var session: AskSession
+    @State private var hotkeyRejection: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -22,39 +23,51 @@ struct SettingsPane: View {
                 }
             }
             labeled("Hotkey") {
-                HotkeyRecorder(
-                    keyCode: $session.settings.hotkeyKeyCode,
-                    modifiers: $session.settings.hotkeyModifiers
-                )
+                HStack(spacing: 8) {
+                    HotkeyRecorder(
+                        keyCode: $session.settings.hotkeyKeyCode,
+                        modifiers: $session.settings.hotkeyModifiers,
+                        onFeedback: { hotkeyRejection = $0 }
+                    )
+                    if !session.settings.hasDefaultHotkey {
+                        Button("Reset") {
+                            hotkeyRejection = nil
+                            session.resetHotkey()
+                        }
+                        .buttonStyle(GhostButtonStyle())
+                        .help("Restore \(HotkeyCodec.display(keyCode: AppSettings.defaultHotkeyKeyCode, modifiers: AppSettings.defaultHotkeyModifiers))")
+                    }
+                }
             }
-            Text("Click the field, then hold the modifiers and press a key. Needs ⌘, ⌃, or ⌥.")
-                .font(.system(size: 11))
-                .foregroundStyle(Theme.mute)
+            .onChange(of: session.settings.hotkeyKeyCode) { _, _ in session.applyHotkey() }
+            .onChange(of: session.settings.hotkeyModifiers) { _, _ in session.applyHotkey() }
+            if let problem = hotkeyRejection ?? session.hotkeyError {
+                Label(problem, systemImage: "exclamationmark.triangle.fill")
+                    .font(.system(size: 11))
+                    .foregroundStyle(Theme.dangerText)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                Text("Click the field, then hold the modifiers and press a key. Needs ⌘, ⌃, or ⌥.")
+                    .font(.system(size: 11))
+                    .foregroundStyle(Theme.mute)
+            }
             labeled("Model override") {
                 SettingsTextField(placeholder: "Leave blank for \(session.settings.engine.title) default", text: $session.settings.modelOverride)
             }
             HStack(spacing: 12) {
                 labeled("Reasoning") {
-                    Picker("", selection: $session.settings.reasoning) {
-                        ForEach(ReasoningSetting.cases(for: session.settings.engine)) { item in
-                            Text(item.title).tag(item)
-                        }
-                    }
-                    .labelsHidden()
-                    .pickerStyle(.menu)
-                    .padding(Theme.settingsControlPadding)
-                    .settingsControlStyle()
+                    SettingsMenu(
+                        items: ReasoningSetting.cases(for: session.settings.engine),
+                        title: \.title,
+                        selection: $session.settings.reasoning
+                    )
                 }
                 labeled("Autonomy") {
-                    Picker("", selection: $session.settings.autonomy) {
-                        ForEach(AutonomySetting.allCases) { item in
-                            Text(item.title).tag(item)
-                        }
-                    }
-                    .labelsHidden()
-                    .pickerStyle(.menu)
-                    .padding(Theme.settingsControlPadding)
-                    .settingsControlStyle()
+                    SettingsMenu(
+                        items: AutonomySetting.allCases,
+                        title: \.title,
+                        selection: $session.settings.autonomy
+                    )
                     .disabled(session.settings.engine == .pi)
                     .opacity(session.settings.engine == .pi ? 0.5 : 1.0)
                 }
@@ -139,5 +152,41 @@ private struct SettingsTextField: View {
             .focused($focused)
             .padding(Theme.settingsControlPadding)
             .settingsControlStyle(isActive: focused)
+    }
+}
+
+/// Popup styled like the settings text fields. A `.menu` picker draws the
+/// system-blue stepper badge, the one off-palette accent in the HUD.
+private struct SettingsMenu<Item: Identifiable & Hashable>: View {
+    let items: [Item]
+    let title: (Item) -> String
+    @Binding var selection: Item
+
+    var body: some View {
+        Menu {
+            Picker("", selection: $selection) {
+                ForEach(items) { item in
+                    Text(title(item)).tag(item)
+                }
+            }
+            .pickerStyle(.inline)
+            .labelsHidden()
+        } label: {
+            HStack(spacing: 6) {
+                Text(title(selection))
+                    .foregroundStyle(Theme.ink)
+                    .lineLimit(1)
+                Spacer(minLength: 6)
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(Theme.mute)
+            }
+            .contentShape(Rectangle())
+        }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .padding(Theme.settingsControlPadding)
+        .settingsControlStyle()
     }
 }

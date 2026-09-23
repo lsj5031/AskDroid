@@ -193,5 +193,48 @@ enum AskDroidMarkdown {
             .link {
                 ForegroundColor(Theme.accent)
             }
+            // `.basic` leaves fenced blocks unfilled, so on the charcoal panel
+            // they read as stray monospaced paragraphs. Give them the well.
+            .codeBlock { configuration in
+                ScrollView(.horizontal, showsIndicators: false) {
+                    configuration.label
+                        .fixedSize(horizontal: false, vertical: true)
+                        .relativeLineSpacing(.em(0.25))
+                        .markdownTextStyle {
+                            FontFamilyVariant(.monospaced)
+                            FontSize(12.5)
+                            ForegroundColor(Theme.ink)
+                            BackgroundColor(nil)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 10)
+                }
+                .background(Theme.well, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .stroke(Theme.hairline, lineWidth: 1)
+                }
+                .markdownMargin(top: 0, bottom: 12)
+            }
+            .table { configuration in
+                configuration.label
+                    .fixedSize(horizontal: false, vertical: true)
+                    .markdownTableBorderStyle(.init(color: Theme.hairline))
+                    .markdownTableBackgroundStyle(.alternatingRows(Theme.well, Color.clear))
+                    .markdownMargin(top: 0, bottom: 12)
+            }
+            .tableCell { configuration in
+                configuration.label
+                    .markdownTextStyle {
+                        if configuration.row == 0 {
+                            FontWeight(.semibold)
+                        }
+                        FontSize(13)
+                    }
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.vertical, 5)
+                    .padding(.horizontal, 10)
+                    .relativeLineSpacing(.em(0.2))
+            }
     }
 }

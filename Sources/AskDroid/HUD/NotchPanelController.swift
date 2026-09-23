@@ -170,7 +170,7 @@ final class NotchPanelController {
             return
         }
         wasExpanded = false
-        if session.phase == .running || session.phase == .completed || session.phase == .failed {
+        if session.showsCompactPill {
             showPill()
         } else {
             hide()
@@ -295,12 +295,13 @@ final class NotchPanelController {
             lastMetrics = metrics
             hosting.rootView = HUDRootView(session: session, metrics: metrics)
         }
-        if session.isExpanded, session.phase == .completed || session.phase == .failed {
+        if session.isExpanded, session.phase == .completed || session.phase == .failed || session.isHistoryOpen {
             // SwiftUI updates on the next runloop turn; re-measure once the
-            // result content has rendered so the panel hugs short answers.
+            // result content has rendered so the panel hugs short answers
+            // and short history lists.
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.session.isExpanded,
-                      self.session.phase == .completed || self.session.phase == .failed
+                      self.session.phase == .completed || self.session.phase == .failed || self.session.isHistoryOpen
                 else { return }
                 self.reposition()
             }
