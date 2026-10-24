@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// A backend that can hold a multi-turn conversation by driving a CLI process.
@@ -280,6 +281,10 @@ struct FoundationProcessLauncher: ProcessLaunching {
         process.standardInput = stdin
         process.standardOutput = stdout
         process.standardError = stderr
+        // A CLI can exit between any two RPC writes. Return EPIPE, not a fatal SIGPIPE.
+        guard fcntl(stdin.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1) != -1 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
         try process.run()
         return FoundationProcess(
             process: process,
