@@ -139,3 +139,7 @@ pi --mode rpc
 # Droid
 droid exec --input-format stream-jsonrpc --output-format stream-jsonrpc
 ```
+
+## License
+
+MIT — see [LICENSE](LICENSE).
