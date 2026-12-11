@@ -4,6 +4,8 @@
 
 Press a hotkey on your Mac. A HUD grows out of the camera housing. Ask Pi or Droid, paste images, watch the answer stream, keep a Markdown file.
 
+**On Windows?** Use [AskDroid for Windows](https://github.com/lsj5031/AskDroid-win).
+
 > **Independent Open-Source Client.** AskDroid is an independent desktop assistant for your local `pi` or `droid` CLI. It is not created by or affiliated with [Pi](https://pi.dev) or [Factory](https://factory.ai).
 
 On a notched MacBook the surface uses the real notch size and a Dynamic Island silhouette. External displays and older Macs get a floating capsule instead.
