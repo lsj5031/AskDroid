@@ -5,6 +5,10 @@ struct SessionSummary: Identifiable, Equatable, Sendable {
     let engine: Engine
     /// Pi: absolute path of the session `.jsonl`. Droid: the session id.
     let reference: String
+    /// Absolute session-file URL. Pi: same file as reference (a path).
+    /// Droid: the <id>.jsonl found during discovery. Nil only for
+    /// hand-constructed summaries; hydration then re-enumerates the store.
+    let filePath: URL?
     let title: String
     let firstPrompt: String?
     let lastActivity: Date
@@ -16,6 +20,20 @@ struct SessionSummary: Identifiable, Equatable, Sendable {
     /// silently starts a brand-new session for a missing `--session` path,
     /// so an unavailable row must never be resumed.
     let isAvailable: Bool
+
+    init(engine: Engine, reference: String, filePath: URL? = nil, title: String,
+         firstPrompt: String?, lastActivity: Date, workingDirectory: String,
+         messageCount: Int, isAvailable: Bool) {
+        self.engine = engine
+        self.reference = reference
+        self.filePath = filePath
+        self.title = title
+        self.firstPrompt = firstPrompt
+        self.lastActivity = lastActivity
+        self.workingDirectory = workingDirectory
+        self.messageCount = messageCount
+        self.isAvailable = isAvailable
+    }
 
     var id: String { "\(engine.rawValue):\(reference)" }
 }
@@ -153,6 +171,7 @@ enum SessionHistory {
         return SessionSummary(
             engine: engine,
             reference: reference,
+            filePath: url,
             title: title,
             firstPrompt: firstPrompt,
             lastActivity: modified,
@@ -180,7 +199,7 @@ enum SessionHistory {
     }
 
     /// Droid keeps `archivedAt` in a sibling `<id>.settings.json`.
-    private static func isArchived(_ url: URL) -> Bool {
+    static func isArchived(_ url: URL) -> Bool {
         let settingsURL = url.deletingPathExtension().appendingPathExtension("settings.json")
         guard let data = try? Data(contentsOf: settingsURL),
               let settings = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],

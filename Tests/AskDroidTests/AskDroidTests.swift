@@ -4553,6 +4553,7 @@ extension AskSessionTests {
         let lines = [
             #"{"type":"session_start","id":"\#(id)","title":"Pelican research","cwd":"\#(cwd.path)"}"#,
             #"{"type":"message","id":"m1","message":{"role":"user","content":[{"type":"text","text":"what is a pelican?"}],"visibility":"both"}}"#,
+            #"{"type":"message","id":"m2","message":{"role":"assistant","content":[{"type":"text","text":"a large seabird"}],"visibility":"both"}}"#,
         ]
         try (lines.joined(separator: "\n") + "\n").write(
             to: root.appendingPathComponent("-project/\(id).jsonl"), atomically: true, encoding: .utf8
@@ -4590,15 +4591,21 @@ extension AskSessionTests {
         XCTAssertFalse(session.isHistoryOpen)
         XCTAssertNil(session.resumingSessionID)
         XCTAssertEqual(session.sessionTitle, "Pelican research")
-        XCTAssertTrue(session.transcript.isEmpty)
+        // Hydration: prefix divider + the one restored turn.
+        XCTAssertEqual(session.transcript.count, 2)
+        XCTAssertEqual(session.transcript[0].kind, .sessionBreak)
+        XCTAssertEqual(session.transcript[1].question, "what is a pelican?")
+        XCTAssertEqual(session.transcript[1].answer, "a large seabird")
+        XCTAssertTrue(session.transcript[1].isRestored)
+        XCTAssertEqual(session.answer, "a large seabird")
 
         session.prompt = "and its wingspan?"
         session.submit()
         _ = await waitForWritten(process, contains: "add_user_message")
         feedDroidTurn(process, delta: "about three metres")
-        _ = await waitForSession { session.transcript.first?.status == .completed }
-        XCTAssertEqual(session.transcript.count, 1)
-        XCTAssertEqual(session.transcript[0].answer, "about three metres")
+        _ = await waitForSession { session.transcript.count == 3 && session.transcript.last?.status == .completed }
+        XCTAssertEqual(session.transcript.count, 3)
+        XCTAssertEqual(session.transcript[2].answer, "about three metres")
         XCTAssertEqual(launcher.count, 1, "the follow-up must ride the resumed CLI")
     }
 
@@ -4628,3 +4635,304 @@ extension AskSessionTests {
         XCTAssertTrue(session.canBrowseHistory)
     }
 }
+
+// MARK: - Restored history integration
+
+extension AskSessionTests {
+    private func piJSONLine(_ object: [String: Any]) -> String {
+        let data = try! JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
+        return String(data: data, encoding: .utf8)!
+    }
+
+    private func makePiStore(lines: [String]) throws -> (root: URL, cwd: URL, base: URL) {
+        let base = FileManager.default.temporaryDirectory.appendingPathComponent("AskDroidPiHistory-\(UUID().uuidString)")
+        let root = base.appendingPathComponent("sessions", isDirectory: true)
+        let cwd = base.appendingPathComponent("Project", isDirectory: true)
+        try FileManager.default.createDirectory(at: root.appendingPathComponent("proj"), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: cwd, withIntermediateDirectories: true)
+        try (lines.joined(separator: "\n") + "\n").write(to: root.appendingPathComponent("proj/sess.jsonl"), atomically: true, encoding: .utf8)
+        return (root, cwd, base)
+    }
+
+    private func piHistoryLines(cwd: URL, tailAssistantMessage: [String: Any]) -> [String] {
+        [
+            piJSONLine(["type": "session", "version": 3, "id": "sess-1", "timestamp": "2025-01-01T00:00:00.000Z", "cwd": cwd.path]),
+            piJSONLine(["type": "message", "id": "e1", "parentId": NSNull(), "timestamp": "2025-01-01T00:00:01.000Z", "message": ["role": "user", "content": [["type": "text", "text": "earlier q"]]] as [String: Any]]),
+            piJSONLine(["type": "message", "id": "e2", "parentId": "e1", "timestamp": "2025-01-01T00:00:02.000Z", "message": tailAssistantMessage])
+        ]
+    }
+
+    private func drivePiGetState(_ launcher: MockLauncher) async throws -> MockProcess {
+        _ = await waitFor { launcher.count >= 1 }
+        let process = launcher.processes[0]
+        _ = await waitForWritten(process, contains: "get_state")
+        let stateID = try XCTUnwrap(requestID(process, containing: "get_state"))
+        process.feedStdout(piJSONLine(["id": stateID, "type": "response", "command": "get_state", "success": true, "data": ["sessionId": "sess-1", "model": ["id": "m1", "provider": "p"]]]))
+        return process
+    }
+
+    func testPiResumeRestoresTranscriptAndArchivesOnlyLiveTurns() async throws {
+        let assistantMessage: [String: Any] = ["role": "assistant", "content": [["type": "text", "text": "earlier a"]], "model": "m1", "provider": "p", "stopReason": "stop", "usage": ["inputTokens": 10, "outputTokens": 5] as [String: Any]]
+        let base = FileManager.default.temporaryDirectory.appendingPathComponent("AskDroidPiHistory-\(UUID().uuidString)")
+        let root = base.appendingPathComponent("sessions", isDirectory: true)
+        let cwd = base.appendingPathComponent("Project", isDirectory: true)
+        try FileManager.default.createDirectory(at: root.appendingPathComponent("proj"), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: cwd, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+        let lines = piHistoryLines(cwd: cwd, tailAssistantMessage: assistantMessage)
+        try (lines.joined(separator: "\n") + "\n").write(to: root.appendingPathComponent("proj/sess.jsonl"), atomically: true, encoding: .utf8)
+
+        let launcher = MockLauncher()
+        let session = makeSession(launcher: launcher, engine: .pi)
+        session.isExpanded = true
+        session.historyRootOverride = root
+        session.historyIncludesAllWorkspaces = true
+        session.openHistory()
+        let loaded = await waitForSession { !session.history.isEmpty }
+        XCTAssertTrue(loaded, "pi history never listed")
+        let saved = session.history[0]
+        session.resume(saved)
+        let process = try await drivePiGetState(launcher)
+        let resumed = await waitForSession { session.resumedSession != nil }
+        XCTAssertTrue(resumed, "pi resume never completed")
+        XCTAssertNil(session.resumingSessionID)
+        XCTAssertFalse(session.isHistoryOpen)
+        XCTAssertEqual(session.transcript.count, 2)
+        XCTAssertEqual(session.transcript[0].kind, .sessionBreak)
+        XCTAssertEqual(session.transcript[1].question, "earlier q")
+        XCTAssertEqual(session.transcript[1].answer, "earlier a")
+        XCTAssertTrue(session.transcript[1].isRestored)
+        XCTAssertEqual(session.answer, "earlier a")
+        XCTAssertEqual(session.sessionTitle, saved.title)
+
+        session.prompt = "follow up"
+        session.submit()
+        _ = await waitForWritten(process, contains: "prompt")
+        let promptID = try XCTUnwrap(requestID(process, containing: "prompt"))
+        process.feedStdout(piJSONLine(["id": promptID, "type": "response", "command": "prompt", "success": true]))
+        process.feedStdout(piJSONLine(["type": "message_update", "assistantMessageEvent": ["type": "text_delta", "delta": "live answer"]]))
+        process.feedStdout(piJSONLine(["type": "agent_settled", "aborted": false]))
+        let done = await waitForSession { session.transcript.count == 3 && session.transcript.last?.status == .completed }
+        XCTAssertTrue(done, "follow-up turn never completed")
+        XCTAssertEqual(launcher.count, 1)
+
+        let answersDir = URL(fileURLWithPath: session.settings.resolvedAnswersDirectory)
+        let files = (try? FileManager.default.contentsOfDirectory(atPath: answersDir.path)) ?? []
+        let markdownFiles = files.filter { $0.hasSuffix(".md") }
+        XCTAssertEqual(markdownFiles.count, 1)
+        let body = try String(contentsOf: answersDir.appendingPathComponent(markdownFiles[0]), encoding: .utf8)
+        XCTAssertTrue(body.contains("follow up"))
+        XCTAssertFalse(body.contains("earlier a"), "restored turns must not be re-archived")
+        XCTAssertEqual(body.components(separatedBy: "earlier q").count - 1, 1, "earlier q may appear only as the archive title: \(body)")
+        XCTAssertTrue(body.contains("2025-01-01T00:00:01Z"), "archive date must come from restored start: \(body)")
+        XCTAssertNil(session.transcript[1].archiveURL)
+    }
+
+    func testPiResumeCorruptHeaderFallsBackToEmptyTranscript() async throws {
+        let base = FileManager.default.temporaryDirectory.appendingPathComponent("AskDroidPiCorrupt-\(UUID().uuidString)")
+        let cwd = base.appendingPathComponent("Project", isDirectory: true)
+        try FileManager.default.createDirectory(at: cwd, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+        let file = base.appendingPathComponent("sess.jsonl")
+        try "{\"type\":\"foreign\"}\n".write(to: file, atomically: true, encoding: .utf8)
+        let saved = SessionSummary(
+            engine: .pi, reference: file.path, title: "Saved", firstPrompt: "earlier",
+            lastActivity: Date(), workingDirectory: cwd.path, messageCount: 2, isAvailable: true
+        )
+        let launcher = MockLauncher()
+        let session = makeSession(launcher: launcher, engine: .pi)
+        session.isExpanded = true
+        session.resume(saved)
+        _ = try await drivePiGetState(launcher)
+        let resumed = await waitForSession { session.resumedSession != nil }
+        XCTAssertTrue(resumed, "resume must succeed despite hydration failure")
+        XCTAssertTrue(session.transcript.isEmpty)
+        XCTAssertEqual(session.sessionTitle, "Saved")
+    }
+
+    func testPiRestoredFailedTailIsNotRetryable() async throws {
+        let assistantMessage: [String: Any] = ["role": "assistant", "content": [["type": "text", "text": "partial"]], "model": "m1", "provider": "p", "stopReason": "error", "errorMessage": "provider blew up"]
+        let base = FileManager.default.temporaryDirectory.appendingPathComponent("AskDroidPiFail-\(UUID().uuidString)")
+        let root = base.appendingPathComponent("sessions", isDirectory: true)
+        let cwd = base.appendingPathComponent("Project", isDirectory: true)
+        try FileManager.default.createDirectory(at: root.appendingPathComponent("proj"), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: cwd, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+        let lines = piHistoryLines(cwd: cwd, tailAssistantMessage: assistantMessage)
+        try (lines.joined(separator: "\n") + "\n").write(to: root.appendingPathComponent("proj/sess.jsonl"), atomically: true, encoding: .utf8)
+
+        let launcher = MockLauncher()
+        let session = makeSession(launcher: launcher, engine: .pi)
+        session.isExpanded = true
+        session.historyRootOverride = root
+        session.historyIncludesAllWorkspaces = true
+        session.openHistory()
+        _ = await waitForSession { !session.history.isEmpty }
+        session.resume(session.history[0])
+        _ = try await drivePiGetState(launcher)
+        let resumed = await waitForSession { session.resumedSession != nil }
+        XCTAssertTrue(resumed)
+        XCTAssertEqual(session.transcript.last?.status, .failed)
+        XCTAssertEqual(session.newestRestoredFailureMessage, "provider blew up")
+        XCTAssertNotEqual(session.phase, .failed)
+        session.prompt = "typed"
+        let countBefore = session.transcript.count
+        session.retryFailedTurn()
+        XCTAssertEqual(session.prompt, "typed")
+        XCTAssertEqual(session.transcript.count, countBefore)
+    }
+
+    func testSecondResumeDuringLoadingIsIgnored() async throws {
+        let fixture = try makeDroidHistory()
+        defer { try? FileManager.default.removeItem(at: fixture.root.deletingLastPathComponent()) }
+        let launcher = MockLauncher()
+        let session = makeSession(launcher: launcher)
+        session.isExpanded = true
+        session.historyRootOverride = fixture.root
+        session.historyIncludesAllWorkspaces = true
+        session.openHistory()
+        _ = await waitForSession { !session.history.isEmpty }
+        let saved = session.history[0]
+        session.resume(saved)
+        _ = await waitFor { launcher.count >= 1 }
+        let process = launcher.processes[0]
+        _ = await waitForWritten(process, contains: "droid.load_session")
+        XCTAssertFalse(session.canBrowseHistory)
+        session.resume(saved)
+        try? await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(launcher.count, 1, "second pick during load must be a no-op")
+        let loadID = try XCTUnwrap(requestID(process, containing: "droid.load_session"))
+        process.feedStdout(piJSONLine(["jsonrpc": "2.0", "id": loadID, "result": ["settings": ["modelId": "gpt-5"]]]))
+        let resumed = await waitForSession { session.resumedSession != nil }
+        XCTAssertTrue(resumed)
+    }
+}
+
+extension AskSessionTests {
+    private func restoredTurns(_ count: Int) -> [Turn] {
+        (1...count).map { Turn(restored: RestoredTurn(question: "q\($0)", answer: "a\($0)")) }
+    }
+
+    private func restoredDivider(_ text: String = "Context compacted") -> Turn {
+        var dto = RestoredTurn(question: text, answer: "")
+        dto.kind = .sessionBreak
+        return Turn(restored: dto)
+    }
+
+    func testRestoredWindowingSplitsAndPrepends() async throws {
+        let session = makeSession(launcher: MockLauncher())
+        session.installRestoredHistory(restoredTurns(51))
+        XCTAssertEqual(session.transcript.count, 21)
+        XCTAssertEqual(session.transcript[0].kind, .sessionBreak)
+        XCTAssertEqual(session.transcript[1].question, "q32")
+        XCTAssertEqual(session.bufferedRestoredTurnCount, 31)
+        let prefixID = session.transcript[0].id
+        let chunk1 = session.showEarlierRestoredTurns()
+        XCTAssertEqual(chunk1.count, 20)
+        XCTAssertEqual(session.transcript.count, 41)
+        XCTAssertEqual(session.bufferedRestoredTurnCount, 11)
+        XCTAssertEqual(session.transcript[0].id, prefixID)
+        XCTAssertEqual(session.transcript[0].question, "Resumed saved session · showing last 40 of 51 turns")
+        XCTAssertEqual(session.transcript[1].question, "q12")
+        let chunk2 = session.showEarlierRestoredTurns()
+        XCTAssertEqual(chunk2.count, 11)
+        XCTAssertEqual(session.transcript.count, 52)
+        XCTAssertEqual(session.bufferedRestoredTurnCount, 0)
+        XCTAssertEqual(session.transcript[0].question, "Resumed saved session · 51 earlier turns restored")
+        XCTAssertEqual(session.transcript[1].question, "q1")
+        let chunk3 = session.showEarlierRestoredTurns()
+        XCTAssertTrue(chunk3.isEmpty)
+        XCTAssertEqual(session.transcript.count, 52)
+    }
+
+    func testRestoredWindowingDividersDoNotCount() async throws {
+        let session = makeSession(launcher: MockLauncher())
+        var turns = restoredTurns(20)
+        turns.append(restoredDivider())
+        turns.append(Turn(restored: RestoredTurn(question: "q21", answer: "a21")))
+        session.installRestoredHistory(turns)
+        XCTAssertEqual(session.bufferedRestoredTurnCount, 1)
+        XCTAssertEqual(session.transcript[1].question, "q2")
+        XCTAssertTrue(session.transcript.contains { $0.kind == .sessionBreak && $0.question == "Context compacted" })
+    }
+
+    func testRestoredTrailingDividerDropped() async throws {
+        let session = makeSession(launcher: MockLauncher())
+        var turns = restoredTurns(1)
+        turns.append(restoredDivider())
+        session.installRestoredHistory(turns)
+        XCTAssertEqual(session.transcript.last?.kind, .turn)
+        XCTAssertEqual(session.transcript.last?.question, "q1")
+    }
+
+    func testRestoredPrefixNoticeCopy() {
+        XCTAssertEqual(AskSession.restoredPrefixNotice(totalTurns: 1, bufferedTurns: 0), "Resumed saved session · 1 earlier turn restored")
+        XCTAssertEqual(AskSession.restoredPrefixNotice(totalTurns: 20, bufferedTurns: 0), "Resumed saved session · 20 earlier turns restored")
+        XCTAssertEqual(AskSession.restoredPrefixNotice(totalTurns: 51, bufferedTurns: 31), "Resumed saved session · showing last 20 of 51 turns")
+        XCTAssertEqual(AskSession.restoredPrefixNotice(totalTurns: 51, bufferedTurns: 11), "Resumed saved session · showing last 40 of 51 turns")
+        XCTAssertEqual(AskSession.restoredPrefixNotice(totalTurns: 51, bufferedTurns: 0), "Resumed saved session · 51 earlier turns restored")
+    }
+
+    func testNewestRestoredFailureMessage() async throws {
+        let session = makeSession(launcher: MockLauncher())
+        var dto = RestoredTurn(question: "q", answer: "partial")
+        dto.status = .failed
+        dto.errorMessage = "boom"
+        session.installRestoredHistory([Turn(restored: dto)])
+        XCTAssertEqual(session.newestRestoredFailureMessage, "boom")
+        XCTAssertNotEqual(session.phase, .failed)
+        XCTAssertNil(session.errorMessage)
+        session.transcript.append(Turn(id: UUID(), question: "live", images: [], answer: "", thinking: "", log: [], status: .running, errorMessage: nil, durationText: nil, tokenSummary: nil, archiveURL: nil))
+        XCTAssertNil(session.newestRestoredFailureMessage)
+    }
+
+    func testInstallRestoredClearsOnNewConversation() async throws {
+        let session = makeSession(launcher: MockLauncher())
+        session.installRestoredHistory(restoredTurns(51))
+        XCTAssertEqual(session.bufferedRestoredTurnCount, 31)
+        session.startNewConversation()
+        let cleared = await waitForSession { session.transcript.isEmpty && session.bufferedRestoredTurns.isEmpty }
+        XCTAssertTrue(cleared)
+    }
+
+    func testPiResume51TurnsWindowsAtTwenty() async throws {
+        let base = FileManager.default.temporaryDirectory.appendingPathComponent("AskDroidPi51-\(UUID().uuidString)")
+        let root = base.appendingPathComponent("sessions", isDirectory: true)
+        let cwd = base.appendingPathComponent("Project", isDirectory: true)
+        try FileManager.default.createDirectory(at: root.appendingPathComponent("proj"), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: cwd, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+        var lines = [piJSONLine(["type": "session", "version": 3, "id": "sess-51", "timestamp": "2025-01-01T00:00:00.000Z", "cwd": cwd.path])]
+        var parent: Any = NSNull()
+        for i in 1...51 {
+            let uid = "u\(i)"
+            let aid = "a\(i)"
+            lines.append(piJSONLine(["type": "message", "id": uid, "parentId": parent, "timestamp": "2025-01-01T00:00:01.000Z", "message": ["role": "user", "content": [["type": "text", "text": "q\(i)"]]] as [String: Any]]))
+            lines.append(piJSONLine(["type": "message", "id": aid, "parentId": uid, "timestamp": "2025-01-01T00:00:02.000Z", "message": ["role": "assistant", "content": [["type": "text", "text": "a\(i)"]], "stopReason": "stop"] as [String: Any]]))
+            parent = aid as NSString
+        }
+        try (lines.joined(separator: "\n") + "\n").write(to: root.appendingPathComponent("proj/sess.jsonl"), atomically: true, encoding: .utf8)
+
+        let launcher = MockLauncher()
+        let session = makeSession(launcher: launcher, engine: .pi)
+        session.isExpanded = true
+        session.historyRootOverride = root
+        session.historyIncludesAllWorkspaces = true
+        session.openHistory()
+        _ = await waitForSession { !session.history.isEmpty }
+        session.resume(session.history[0])
+        _ = try await drivePiGetState(launcher)
+        let resumed = await waitForSession { session.resumedSession != nil }
+        XCTAssertTrue(resumed)
+        XCTAssertEqual(session.transcript.count, 21)
+        XCTAssertEqual(session.transcript[1].question, "q32")
+        XCTAssertEqual(session.bufferedRestoredTurnCount, 31)
+        _ = session.showEarlierRestoredTurns()
+        _ = session.showEarlierRestoredTurns()
+        XCTAssertEqual(session.bufferedRestoredTurnCount, 0)
+        XCTAssertEqual(session.transcript.filter { $0.kind == .turn }.count, 51)
+        XCTAssertEqual(session.transcript[1].question, "q1")
+    }
+}
+
+

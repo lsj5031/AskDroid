@@ -35,7 +35,29 @@ struct Turn: Identifiable, Equatable {
     var durationText: String?
     var tokenSummary: String?
     var archiveURL: URL?
+    var isRestored = false
     var kind: Kind = .turn
+}
+
+extension Turn {
+    init(restored dto: RestoredTurn) {
+        var turn = Turn(
+            id: UUID(),
+            question: dto.question,
+            images: [],
+            answer: dto.answer,
+            thinking: dto.thinking,
+            log: dto.log,
+            status: dto.status == .completed ? .completed : .failed,
+            errorMessage: dto.errorMessage,
+            durationText: nil,
+            tokenSummary: dto.tokenSummary,
+            archiveURL: nil,
+            kind: dto.kind == .turn ? .turn : .sessionBreak
+        )
+        turn.isRestored = true
+        self = turn
+    }
 }
 
 /// Context-window fill reported by the engine, for footer meta.
@@ -153,6 +175,14 @@ final class AskSession: ObservableObject {
     /// messages live only in the engine's context, not in `transcript`.
     @Published private(set) var resumedSession: SessionSummary?
     private var historyGeneration = 0
+    private var resumeGeneration = 0
+    /// Restored turns not yet inserted (oldest to newest), awaiting Show earlier.
+    /// Invariant: non-empty implies restoredPrefixTurnID != nil and that
+    /// divider is in transcript.
+    @Published var bufferedRestoredTurns: [Turn] = []
+    private var restoredPrefixTurnID: UUID?
+    static let restoredInitialWindowSize = 20
+    static let restoredPrependChunkSize = 20
     /// Test seam: reads history from here instead of the engine's store.
     var historyRootOverride: URL?
 
@@ -595,11 +625,106 @@ final class AskSession: ObservableObject {
         }
     }
 
+    var bufferedRestoredTurnCount: Int { bufferedRestoredTurns.filter { $0.kind == .turn }.count }
+
+    var nextRestoredPrependCount: Int { min(Self.restoredPrependChunkSize, bufferedRestoredTurnCount) }
+
+    var newestRestoredFailureMessage: String? {
+        guard let t = transcript.last, t.isRestored, t.status == .failed else { return nil }
+        return t.errorMessage
+    }
+
+    /// Splits restored turns into the initial window and the earlier buffer.
+    /// Dividers never count toward the window; trailing dividers are dropped
+    /// so transcript.last is never a divider.
+    static func splitRestoredInitialWindow(_ turns: [Turn], windowSize: Int = restoredInitialWindowSize) -> (initial: [Turn], buffered: [Turn]) {
+        var trimmed = turns
+        while let last = trimmed.last, last.kind == .sessionBreak { trimmed.removeLast() }
+        let realCount = trimmed.filter { $0.kind == .turn }.count
+        guard realCount > windowSize else { return (trimmed, []) }
+        let targetOrdinal = realCount - windowSize
+        var ordinal = -1
+        var start = trimmed.count
+        for (i, turn) in trimmed.enumerated() where turn.kind == .turn {
+            ordinal += 1
+            if ordinal == targetOrdinal { start = i; break }
+        }
+        while start > 0, trimmed[start - 1].kind == .sessionBreak { start -= 1 }
+        return (Array(trimmed[start...]), Array(trimmed[..<start]))
+    }
+
+    static func takeRestoredPrependChunk(from buffered: [Turn], chunkSize: Int = restoredPrependChunkSize) -> (chunk: [Turn], remainder: [Turn]) {
+        let realCount = buffered.filter { $0.kind == .turn }.count
+        guard realCount > 0 else { return ([], buffered) }
+        let takeReal = min(chunkSize, realCount)
+        let targetOrdinal = realCount - takeReal
+        var ordinal = -1
+        var start = buffered.count
+        for (i, turn) in buffered.enumerated() where turn.kind == .turn {
+            ordinal += 1
+            if ordinal == targetOrdinal { start = i; break }
+        }
+        while start > 0, buffered[start - 1].kind == .sessionBreak { start -= 1 }
+        return (Array(buffered[start...]), Array(buffered[..<start]))
+    }
+
+    static func restoredPrefixNotice(totalTurns: Int, bufferedTurns: Int) -> String {
+        if bufferedTurns > 0 {
+            return "Resumed saved session · showing last \(totalTurns - bufferedTurns) of \(totalTurns) turns"
+        }
+        return totalTurns == 1 ? "Resumed saved session · 1 earlier turn restored"
+                               : "Resumed saved session · \(totalTurns) earlier turns restored"
+    }
+
+    func installRestoredHistory(_ restored: [Turn]) {
+        let (initial, buffered) = Self.splitRestoredInitialWindow(restored)
+        bufferedRestoredTurns = buffered
+        let bufferedCount = buffered.filter { $0.kind == .turn }.count
+        let total = initial.filter { $0.kind == .turn }.count + bufferedCount
+        guard total > 0 else { transcript = []; restoredPrefixTurnID = nil; syncMirrorsToNewestTurn(); return }
+        let prefix = Turn(
+            id: UUID(),
+            question: Self.restoredPrefixNotice(totalTurns: total, bufferedTurns: bufferedCount),
+            images: [], answer: "", thinking: "", log: [], status: .completed,
+            errorMessage: nil, durationText: nil, tokenSummary: nil, archiveURL: nil,
+            kind: .sessionBreak
+        )
+        var prefixTurn = prefix
+        prefixTurn.isRestored = true
+        restoredPrefixTurnID = prefixTurn.id
+        transcript = [prefixTurn] + initial
+        syncMirrorsToNewestTurn()
+    }
+
+    @discardableResult func showEarlierRestoredTurns() -> [Turn] {
+        guard !bufferedRestoredTurns.isEmpty else { return [] }
+        let (chunk, remainder) = Self.takeRestoredPrependChunk(from: bufferedRestoredTurns)
+        bufferedRestoredTurns = remainder
+        var prefix: Turn?
+        if let id = restoredPrefixTurnID, let i = transcript.firstIndex(where: { $0.id == id }) {
+            prefix = transcript.remove(at: i)
+        }
+        transcript.insert(contentsOf: chunk, at: 0)
+        let total = transcript.filter { $0.isRestored && $0.kind == .turn }.count
+            + remainder.filter { $0.kind == .turn }.count
+        var p = prefix ?? Turn(
+            id: UUID(), question: "", images: [], answer: "", thinking: "", log: [],
+            status: .completed, errorMessage: nil, durationText: nil, tokenSummary: nil,
+            archiveURL: nil, kind: .sessionBreak
+        )
+        if prefix == nil { p.isRestored = true }
+        p.question = Self.restoredPrefixNotice(totalTurns: total, bufferedTurns: remainder.filter { $0.kind == .turn }.count)
+        transcript.insert(p, at: 0)
+        restoredPrefixTurnID = p.id
+        AskLog.line("restored prepend inserted=\(chunk.count) buffered=\(remainder.count)")
+        return chunk
+    }
+
     /// Resubmits the most recent failed turn's question (and images) as a new
     /// turn. The failed turn stays in the transcript.
     func retryFailedTurn() {
         guard phase != .running else { return }
-        guard let failed = transcript.last(where: { $0.status == .failed }) else { return }
+        guard let failed = transcript.last(where: { $0.status == .failed && !$0.isRestored }) else { return }
         prompt = failed.question
         images = failed.images
         submit()
@@ -609,6 +734,7 @@ final class AskSession: ObservableObject {
     /// footer's "New" button maps here. The handle stays live: Pi resets
     /// in-process and droid relaunches inside the same handle.
     func startNewConversation() {
+        resumeGeneration += 1
         let client = self.engine
         let handle = activeHandle
         if resumedSession != nil {
@@ -653,6 +779,8 @@ final class AskSession: ObservableObject {
     /// began, the whole UI clears, as before. With one, only the old turns
     /// go: the new turn's UI state must survive.
     private func completeReset(dropping priorTurnIDs: Set<UUID>) {
+        bufferedRestoredTurns = []
+        restoredPrefixTurnID = nil
         retainedSessionID = nil
         guard transcript.contains(where: { !priorTurnIDs.contains($0.id) }) else {
             transcript = []
@@ -705,8 +833,26 @@ final class AskSession: ObservableObject {
     /// Continues a saved session. The live session closes first (one CLI
     /// per engine); the transcript clears only once the engine confirms the
     /// load, so a failed pick keeps what's on screen.
+    /// Snapshots the session file for hydration (after the previous handle
+    /// closes, before the new engine launches). Nil = no hydration today.
+    private func snapshotSessionFile(_ summary: SessionSummary) -> SessionSnapshot? {
+        let url: URL
+        switch summary.engine {
+        case .pi:
+            url = summary.filePath ?? URL(fileURLWithPath: summary.reference)
+        case .droid:
+            guard let resolved = summary.filePath
+                ?? SessionHistory.droidFileURL(reference: summary.reference, root: historyRootOverride ?? SessionHistory.root(for: .droid))
+            else { return nil }
+            url = resolved
+        }
+        return SessionSnapshot.capture(url: url)
+    }
+
     func resume(_ summary: SessionSummary) {
         guard summary.isAvailable, summary.engine == settings.engine, canBrowseHistory else { return }
+        resumeGeneration += 1
+        let generation = resumeGeneration
         resumingSessionID = summary.id
         historyError = nil
         let client = self.engine
@@ -718,14 +864,31 @@ final class AskSession: ObservableObject {
                 await client.close(previous)
             }
             guard let self else { return }
+            let snapshot = self.snapshotSessionFile(summary)
+            let rootOverride = self.historyRootOverride
+            let parseTask: Task<RestoredHistoryResult?, Never>? = snapshot.map { snap in
+                Task.detached(priority: .userInitiated) {
+                    SessionHistory.hydrate(summary: summary, snapshot: snap, root: rootOverride,
+                                           isCancelled: { Task.isCancelled })
+                }
+            }
             do {
                 let handle = try await client.resume(summary, settings: self.settings) { [weak self] event in
                     Task { @MainActor in
                         self?.handle(event)
                     }
                 }
-                self.didResume(summary, handle: handle)
+                let restored = await parseTask?.value ?? nil
+                guard generation == self.resumeGeneration, self.resumingSessionID == summary.id else {
+                    parseTask?.cancel()
+                    await client.close(handle)
+                    if self.resumingSessionID == summary.id { self.resumingSessionID = nil }
+                    return
+                }
+                self.didResume(summary, handle: handle, restored: restored)
             } catch {
+                parseTask?.cancel()
+                guard generation == self.resumeGeneration else { return }
                 self.resumingSessionID = nil
                 self.historyError = error.localizedDescription
                 if previous != nil || self.resumedSession != nil {
@@ -736,12 +899,17 @@ final class AskSession: ObservableObject {
         }
     }
 
-    private func didResume(_ summary: SessionSummary, handle: SessionHandle) {
+    private func didResume(_ summary: SessionSummary, handle: SessionHandle, restored: RestoredHistoryResult?) {
         activeHandle = handle
         retainedSessionID = nil
         needsFreshSessionNotice = false
-        transcript = []
         clearConversationUI()
+        let mapped = (restored?.turns ?? []).map(Turn.init(restored:))
+        installRestoredHistory(mapped)
+        if let restored {
+            conversationStartedAt = restored.firstEntryTimestamp
+            conversationModel = restored.lastModel
+        }
         resumingSessionID = nil
         resumedSession = summary
         if summary.title != SessionHistory.untitled {
@@ -753,7 +921,7 @@ final class AskSession: ObservableObject {
         isHistoryOpen = false
         touchSessionActivity()
         NotificationCenter.default.post(name: .askDroidFocusInput, object: nil)
-        AskLog.line("resumed \(summary.engine.rawValue) session \(summary.reference)")
+        AskLog.line("resumed \(summary.engine.rawValue) session \(summary.reference) — restored \(transcript.count) turn(s), \(bufferedRestoredTurns.count) buffered")
     }
 
     /// Screenshot seam: sets state that is otherwise only reachable through
@@ -1194,7 +1362,7 @@ final class AskSession: ObservableObject {
     /// One file per conversation: the first write resolves the base name
     /// (title-derived when the session has one), later writes reuse it.
     private func archiveConversation() {
-        let completed = transcript.filter { $0.status == .completed && $0.kind == .turn }
+        let completed = transcript.filter { $0.status == .completed && $0.kind == .turn && !$0.isRestored }
         guard !completed.isEmpty else { return }
         do {
             let archived = try AnswerArchive.write(
@@ -1216,7 +1384,7 @@ final class AskSession: ObservableObject {
             conversationArchiveBase = archived.baseName
             // Every completed turn points at the same living file.
             for turn in transcript
-            where turn.kind == .turn && turn.status == .completed && turn.archiveURL != archived.markdownURL {
+            where turn.kind == .turn && turn.status == .completed && !turn.isRestored && turn.archiveURL != archived.markdownURL {
                 mutateTurn(turn.id) { $0.archiveURL = archived.markdownURL }
             }
             archiveError = nil
@@ -1310,6 +1478,8 @@ final class AskSession: ObservableObject {
         contextStats = nil
         pending = []
         expandedTurnIDs = []
+        bufferedRestoredTurns = []
+        restoredPrefixTurnID = nil
         sessionTitle = nil
         resumedSession = nil
         conversationArchiveBase = nil

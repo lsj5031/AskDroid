@@ -215,6 +215,7 @@ struct ExpandedHUD: View {
     @State private var answerContentHeight: CGFloat = 0
     @State private var answerContentMinY: CGFloat = 0
     @State private var answerViewportHeight: CGFloat = 0
+    @State private var prependAnchorTurnID: UUID?
 
     private var showsConversation: Bool {
         // Any history or a live turn makes the panel the conversation
@@ -390,15 +391,28 @@ struct ExpandedHUD: View {
             ZStack(alignment: .bottomTrailing) {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 12) {
+                        if !session.bufferedRestoredTurns.isEmpty {
+                            Button {
+                                prependAnchorTurnID = priorTurns.first(where: { $0.kind == .turn })?.id
+                                session.showEarlierRestoredTurns()
+                            } label: {
+                                Label("Show earlier \(session.nextRestoredPrependCount) turn\(session.nextRestoredPrependCount == 1 ? "" : "s")", systemImage: "chevron.up")
+                            }
+                            .buttonStyle(GhostButtonStyle())
+                            .accessibilityLabel("Show earlier restored turns")
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        }
                         ForEach(priorTurns) { turn in
                             if turn.kind == .sessionBreak {
                                 SessionBreakRow(notice: turn.question)
+                                    .id(turn.id)
                             } else {
                                 CollapsedTurnRow(
                                     turn: turn,
                                     isExpanded: session.expandedTurnIDs.contains(turn.id),
                                     onToggle: { session.toggleExpandedRow(turn.id) }
                                 )
+                                .id(turn.id)
                             }
                         }
                         if !priorTurns.isEmpty {
@@ -464,6 +478,16 @@ struct ExpandedHUD: View {
                 followAnswer(proxy)
             }
             .onChange(of: session.transcript.count) { _, _ in
+                if let anchorID = prependAnchorTurnID {
+                    prependAnchorTurnID = nil
+                    // Defer to the next runloop: inserting rows above the
+                    // viewport shifts layout first; scrolling synchronously
+                    // races that layout and visibly jumps.
+                    DispatchQueue.main.async {
+                        proxy.scrollTo(anchorID, anchor: .top)
+                    }
+                    return
+                }
                 // Turn start: lead with the new question, history above the
                 // fold. At this point the answer is empty, so the question
                 // sits at the top of a short page and streaming can still
@@ -523,6 +547,11 @@ struct ExpandedHUD: View {
                 .id(AnswerScrollAnchor.question)
             if session.phase == .failed, let errorMessage = session.errorMessage {
                 failureBlock(errorMessage)
+            } else if let restoredError = session.newestRestoredFailureMessage {
+                Text(restoredError)
+                    .font(.system(size: 13))
+                    .foregroundStyle(Theme.dangerText)
+                    .textSelection(.enabled)
             }
             if let archiveError = session.archiveError {
                 Text(archiveError)
