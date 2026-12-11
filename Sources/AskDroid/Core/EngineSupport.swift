@@ -49,7 +49,7 @@ protocol EngineClient: AnyObject, Sendable {
 
     /// Clear conversation context without dropping the session where the
     /// engine supports it.
-    func reset(_ handle: SessionHandle) async
+    func reset(_ handle: SessionHandle) async -> Bool
 
     /// Graceful shutdown.
     func close(_ handle: SessionHandle) async
@@ -165,8 +165,12 @@ enum EngineEvent: Sendable {
     case contextStats(used: Int, limit: Int)
     /// Steering queue changes (plan 008 Phase 7).
     case queueChanged([String])
+    /// Pi cleared its queue during an abort; texts restored to the composer.
+    case queueRestored([String])
     /// The engine accepted a steered prompt: it is now in the live turn.
     case steerAccepted
+    /// Pi rejected a steered prompt; the text was not delivered.
+    case steerRejected(text: String, error: String)
     /// The engine named the session (droid's `session_title_updated`).
     case sessionTitle(String)
     /// The CLI process is gone. `nil` reason means we closed it ourselves.
@@ -213,6 +217,14 @@ final class FoundationProcess: ProcessIO, @unchecked Sendable {
     let standardError: FileHandle
     private let stateLock = NSLock()
     private var readersClosed = false
+    private var terminateRequestedStorage = false
+    private var stdinClosed = false
+
+    /// Test observability (read under stateLock).
+    var terminateRequested: Bool {
+        stateLock.lock(); defer { stateLock.unlock() }
+        return terminateRequestedStorage
+    }
 
     init(process: Process, stdin: FileHandle, stdout: FileHandle, stderr: FileHandle) {
         self.process = process
@@ -237,9 +249,24 @@ final class FoundationProcess: ProcessIO, @unchecked Sendable {
     }
 
     func terminate() {
+        // Once only: pi treats a second signal during shutdown as an
+        // immediate exit skipping dispose, and several callers (stderr-auth,
+        // shutdown, timeout fallback) can race here.
+        stateLock.lock()
+        if terminateRequestedStorage { stateLock.unlock(); return }
+        terminateRequestedStorage = true
+        stateLock.unlock()
         if process.isRunning {
             process.terminate()
         }
+        closeStdinOnce()
+    }
+
+    private func closeStdinOnce() {
+        stateLock.lock()
+        if stdinClosed { stateLock.unlock(); return }
+        stdinClosed = true
+        stateLock.unlock()
         try? stdin.close()
     }
 
@@ -258,7 +285,7 @@ final class FoundationProcess: ProcessIO, @unchecked Sendable {
         stateLock.lock()
         readersClosed = true
         stateLock.unlock()
-        try? stdin.close()
+        closeStdinOnce()
     }
 }
 
@@ -313,19 +340,38 @@ typealias TurnEnder = @Sendable (TurnState, TurnOutcome) async -> Void
 actor EngineSession {
     /// What a claimed JSON-RPC request id was spent on, so responses can be
     /// correlated now that ids are monotonic instead of hardcoded.
-    enum RequestKind {
+    enum RequestKind: Equatable {
         case initialize
         case userMessage
         case interrupt
         case contextStats
         case closeSession
-        /// A steered prompt sent while another turn is streaming.
-        case steer
+        /// A steered prompt sent while another turn is streaming; carries
+        /// the prompt text so a rejection can restore it to the composer.
+        case steer(String)
         /// Droid's `load_session` handshake for a resumed session.
         case loadSession
         /// Droid's `update_session_settings`, re-applying AskDroid's
         /// overrides on a resumed session.
         case updateSettings
+        /// Pi abort confirmation (waits for idle before responding).
+        case abort
+        /// Pi clear_queue before abort; returns the cleared texts.
+        case clearQueue
+        /// Pi new_session confirmation; may be vetoed by extensions.
+        case newSession
+        /// Pi set_session_name; confirmation arrives as session_info_changed.
+        case sessionName
+    }
+
+    /// A correlated command response (abort/clear_queue/new_session) kept
+    /// until its waiter consumes it, so a fast response is never lost.
+    struct CommandResponse: Sendable {
+        var success: Bool
+        var error: String?
+        var cancelled: Bool?
+        var steering: [String] = []
+        var followUp: [String] = []
     }
 
     let engine: Engine
@@ -340,6 +386,7 @@ actor EngineSession {
     private(set) var initializeError: String?
     private(set) var nextRequestID = 1
     private var pendingRequests: [String: RequestKind] = [:]
+    private var commandResponses: [String: CommandResponse] = [:]
 
     init(engine: Engine, settings: AppSettings) {
         self.engine = engine
@@ -370,11 +417,40 @@ actor EngineSession {
         pendingRequests[id] = nil
     }
 
+    func recordCommandResponse(id: String, _ response: CommandResponse) {
+        commandResponses[id] = response
+    }
+
+    func forgetCommandResponse(id: String) {
+        commandResponses[id] = nil
+        pendingRequests[id] = nil
+    }
+
+    /// Polls for a correlated command response (same idiom as awaitReady).
+    /// Returns nil on timeout or when the process's readers are closed;
+    /// consumes the store entry either way.
+    func awaitCommandResponse(id: String, timeoutSeconds: Int, process: any ProcessIO) async -> CommandResponse? {
+        let deadline = Date().addingTimeInterval(TimeInterval(timeoutSeconds))
+        while true {
+            if let response = commandResponses[id] {
+                forgetCommandResponse(id: id)
+                return response
+            }
+            if process.readersAreClosed || Date() >= deadline {
+                forgetCommandResponse(id: id)
+                return nil
+            }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+    }
+
     func setSessionID(_ id: String) {
+        guard let id = id.trimmedOrNil else { return }
         sessionID = id
     }
 
     func setModel(_ model: String) {
+        guard let model = model.trimmedOrNil else { return }
         self.model = model
     }
 
@@ -412,6 +488,11 @@ actor TurnState {
     private(set) var answer = ""
     private(set) var tokenUsage: TokenUsage?
     private(set) var lastError: String?
+    /// Assistant error deferred until agent_settled: pi may retry or
+    /// compact-and-retry it away, so it must not fail the turn eagerly.
+    private(set) var pendingError: String?
+    /// First stop request (interrupt vs timeout) wins; settled honors it.
+    private(set) var stopOutcome: TurnOutcome?
     private(set) var outcome: TurnOutcome?
     private(set) var log: [String] = []
 
@@ -441,6 +522,21 @@ actor TurnState {
         // First error wins: a later mark (e.g. from a timeout racing process
         // teardown) would only mask the real cause.
         if lastError == nil { lastError = error }
+    }
+
+    func setPendingError(_ error: String) {
+        if pendingError == nil { pendingError = error }
+    }
+
+    func clearPendingError() {
+        pendingError = nil
+    }
+
+    @discardableResult
+    func requestStop(_ outcome: TurnOutcome) -> Bool {
+        guard stopOutcome == nil else { return false }
+        stopOutcome = outcome
+        return true
     }
 
     /// Ends the turn. The first outcome wins; later calls are no-ops so a
@@ -525,12 +621,72 @@ enum EngineSupport {
         }
     }
 
-    /// PATH augmentation so CLIs installed outside the GUI session's PATH are found.
+    /// Session-state variables pi injects into shells it spawns (see pi's
+    /// environment-variables docs). A fresh child session is never the
+    /// parent pi session, so these are always scrubbed — mirroring pi's own
+    /// deletion list for nested processes. Inert for pi startup, but stale
+    /// and misleading for extensions and droid's shell tools.
+    static let piSessionEnvironmentKeys = [
+        "PI_SESSION_ID", "PI_SESSION_FILE",
+        "PI_PROVIDER", "PI_MODEL", "PI_REASONING_LEVEL",
+    ]
+
+    /// Config-redirection variables. Scrubbed only when pi session markers
+    /// are present in `base` (i.e. AskDroid was launched from inside a pi
+    /// session, whose agent dir must not become the child's). A deliberate
+    /// launchctl-set agent dir arrives without session markers and is
+    /// honored. TAU_* included: pi derives these names from its app name,
+    /// so a fork binary discovered as `pi` would read them.
+    static let piConfigEnvironmentKeys = [
+        "PI_CODING_AGENT_DIR", "PI_CODING_AGENT_SESSION_DIR",
+        "PI_PACKAGE_DIR", "PI_MANAGED_INSTALL_ROOT",
+        "TAU_CODING_AGENT_DIR", "TAU_CODING_AGENT_SESSION_DIR",
+    ]
+
+    static func isFromPiSession(base: [String: String]) -> Bool {
+        piSessionEnvironmentKeys.contains { !(base[$0] ?? "").isEmpty }
+    }
+
+    /// PATH entries pi prepends for its own agent dir (e.g.
+    /// `~/.free-pi/agent/bin`) when AskDroid is launched from a pi session.
+    /// The default `~/.pi/agent/bin` is pi's legitimate managed-shim dir
+    /// and is never treated as stale.
+    static func stalePiAgentBins(
+        base: [String: String] = ProcessInfo.processInfo.environment,
+        home: String = NSHomeDirectory()
+    ) -> [String] {
+        guard isFromPiSession(base: base) else { return [] }
+        let ownBin = "\(home)/.pi/agent/bin"
+        var stale: [String] = []
+        for key in ["PI_CODING_AGENT_DIR", "TAU_CODING_AGENT_DIR"] {
+            guard let dir = base[key], !dir.isEmpty else { continue }
+            let bin = (dir as NSString).expandingTildeInPath + "/bin"
+            if bin != ownBin { stale.append(bin) }
+        }
+        return stale
+    }
+
+    /// Environment for a child CLI process: inherited env minus pi
+    /// session-state leakage, plus PATH augmentation so CLIs installed
+    /// outside the GUI session's PATH are found, plus a HOME guarantee
+    /// (filled only when missing/empty; a deliberate value is preserved).
     static func augmentedEnvironment(
         base: [String: String] = ProcessInfo.processInfo.environment,
         home: String = NSHomeDirectory()
     ) -> [String: String] {
         var environment = base
+        for key in piSessionEnvironmentKeys {
+            environment.removeValue(forKey: key)
+        }
+        let staleBins = stalePiAgentBins(base: base, home: home)
+        if isFromPiSession(base: base) {
+            for key in piConfigEnvironmentKeys {
+                environment.removeValue(forKey: key)
+            }
+        }
+        if (environment["HOME"] ?? "").isEmpty {
+            environment["HOME"] = home
+        }
         let extras = [
             "\(home)/.local/bin",
             "\(home)/.local/share/mise/shims",
@@ -538,13 +694,22 @@ enum EngineSupport {
             "/opt/homebrew/bin",
             "/usr/local/bin",
         ]
-        let current = environment["PATH"] ?? ""
+        let current = (environment["PATH"] ?? "")
+            .split(separator: ":").map(String.init)
+            .filter { !staleBins.contains($0) }
+            .joined(separator: ":")
         environment["PATH"] = (extras + [current]).joined(separator: ":")
         return environment
     }
 }
 
 enum EngineProcessRunner {
+    /// Outcome of an engine-confirmed abort (clear_queue + abort for pi).
+    struct AbortResult: Sendable {
+        var confirmed: Bool
+        var clearedTexts: [String]
+    }
+
     typealias LineHandler = @Sendable (
         _ line: String,
         _ process: any ProcessIO,
@@ -579,8 +744,14 @@ enum EngineProcessRunner {
         /// state. The handle finalizes the turn and returns to idle — the
         /// process keeps running.
         let onTurnEnd: TurnEnder
-        /// Called once the process has exited and both readers have joined.
+        /// Called once the process has exited and readers have joined
+        /// (or the join timed out).
         let onProcessExit: @Sendable (_ status: Int32) async -> Void
+        /// Confirmed stop for the running turn (pi: clear_queue then abort,
+        /// awaiting responses). Nil preserves immediate-end semantics (droid).
+        let abortTurn: (@Sendable (any ProcessIO, EngineSession, TurnState) async -> AbortResult)?
+        /// Client grace for an abort confirmation before giving up.
+        let abortGraceSeconds: Int
 
         init(
             engine: Engine,
@@ -596,7 +767,9 @@ enum EngineProcessRunner {
             composeTurnMessage: @escaping @Sendable (any ProcessIO, EngineSession, TurnState) async throws -> Void,
             turnDidEnd: (@Sendable (any ProcessIO, EngineSession) async -> Void)? = nil,
             onTurnEnd: @escaping TurnEnder,
-            onProcessExit: @escaping @Sendable (_ status: Int32) async -> Void
+            onProcessExit: @escaping @Sendable (_ status: Int32) async -> Void,
+            abortTurn: (@Sendable (any ProcessIO, EngineSession, TurnState) async -> AbortResult)? = nil,
+            abortGraceSeconds: Int = 30
         ) {
             self.engine = engine
             self.initialActivity = initialActivity
@@ -612,6 +785,8 @@ enum EngineProcessRunner {
             self.turnDidEnd = turnDidEnd
             self.onTurnEnd = onTurnEnd
             self.onProcessExit = onProcessExit
+            self.abortTurn = abortTurn
+            self.abortGraceSeconds = abortGraceSeconds
         }
     }
 }
@@ -645,6 +820,7 @@ actor SessionHandle {
     private let makeProcess: @Sendable () async throws -> any ProcessIO
 
     private struct Connection {
+        let id = UUID()
         let process: any ProcessIO
         let state: EngineSession
     }
@@ -657,7 +833,13 @@ actor SessionHandle {
     /// RPC responses, context stats) still has somewhere to dispatch.
     private var lastTurn: TurnState?
     private var settler: TurnSettler?
+    /// True from send() entry until it returns; concurrent sends fail fast
+    /// instead of overwriting currentTurn/settler/turnTimer.
+    private var isSendingTurn = false
     private var turnTimer: Task<Void, Never>?
+    /// Bound on joining stdout/stderr readers after process exit; a
+    /// grandchild holding the pipes must not hang the death-watch forever.
+    var readerJoinTimeout: Duration = .milliseconds(500)
     private(set) var lastExitStatus: Int32?
     private(set) var didClose = false
     /// Set synchronously inside `open()` so concurrent callers can't launch
@@ -686,7 +868,15 @@ actor SessionHandle {
     var state: EngineSession? { connection?.state }
 
     func writeLine(_ line: String) throws {
-        try connection?.process.write(line)
+        guard let connection else {
+            throw EngineError.failed("The \(engine.title) session is not connected.")
+        }
+        try connection.process.write(line)
+    }
+
+    func liveTurnExists() async -> Bool {
+        guard let turn = currentTurn else { return false }
+        return await !turn.isEnded
     }
 
     // MARK: Lifecycle
@@ -701,7 +891,8 @@ actor SessionHandle {
         lastExitStatus = nil
         let process = try await makeProcess()
         let state = EngineSession(engine: engine, settings: settings)
-        connection = Connection(process: process, state: state)
+        let conn = Connection(process: process, state: state)
+        connection = conn
         if currentTurn == nil {
             // stdout routing needs a turn to dispatch against. Without this
             // placeholder, a handshake response that beats the first turn
@@ -712,7 +903,7 @@ actor SessionHandle {
                 startedAt: Date()
             )
         }
-        startSupervision(process: process, state: state)
+        startSupervision(process: process, state: state, connectionID: conn.id)
         do {
             try await config.initializeSession(process, state)
         } catch {
@@ -724,6 +915,12 @@ actor SessionHandle {
     /// Runs one turn to completion. Returns when the turn settles; unless
     /// `lifetime` is `.oneShot`, the process stays alive for the next turn.
     func send(_ request: EngineRequest, turnID: UUID, lifetime: TurnLifetime = .persistent) async {
+        guard !isSendingTurn else {
+            sink(.failed(turnID, EngineError.failed("A \(engine.title) turn is already running.").localizedDescription))
+            return
+        }
+        isSendingTurn = true
+        defer { isSendingTurn = false }
         if didClose {
             sink(.failed(turnID, EngineError.failed("The \(engine.title) session is closed.").localizedDescription))
             return
@@ -814,6 +1011,50 @@ actor SessionHandle {
         await endTurn(turn, .interrupted)
     }
 
+    /// Confirmed stop for the running turn (pi): asks the engine to clear
+    /// its queue and abort, awaiting confirmation before the turn ends, so
+    /// no queued work leaks into the next turn. First stop request wins
+    /// between interrupt and timeout; the loser rides the winner's outcome
+    /// for a bounded time. Unconfirmed aborts still end the turn locally:
+    /// timeouts (.failed) terminate a wedged process as a last resort,
+    /// interrupts keep the session (the next prompt is then a recoverable
+    /// rejection if pi is still busy).
+    func stopCurrentTurn(_ outcome: TurnOutcome, markError: String? = nil) async {
+        guard let turn = currentTurn, await !turn.isEnded else { return }
+        let wonStop = await turn.requestStop(outcome)
+        if let markError {
+            await turn.mark(error: markError)
+        }
+        guard wonStop else {
+            await waitForTurnEnd(turn, timeoutSeconds: config.abortGraceSeconds + 15)
+            return
+        }
+        sink(.activity(turn.turnID, outcome == .interrupted ? "Stopping…" : "Stopping timed-out turn…"))
+        guard let conn = connection, let abortTurn = config.abortTurn else {
+            await endTurn(turn, outcome)
+            return
+        }
+        let result = await abortTurn(conn.process, conn.state, turn)
+        if result.confirmed {
+            // agent_settled normally already ended the turn (pi emits it
+            // before the abort response); an idle abort produces none.
+            await waitForTurnEnd(turn, timeoutSeconds: 5)
+        }
+        if await !turn.isEnded {
+            if !result.confirmed, outcome == .failed {
+                conn.process.terminate()
+            }
+            await endTurn(turn, outcome)
+        }
+    }
+
+    private func waitForTurnEnd(_ turn: TurnState, timeoutSeconds: Int) async {
+        let deadline = Date().addingTimeInterval(TimeInterval(timeoutSeconds))
+        while !(await turn.isEnded), Date() < deadline {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+    }
+
     /// Forgets conversation-scoped identity after an in-process reset.
     func clearConversationContext() async {
         await connection?.state.resetContext()
@@ -901,9 +1142,8 @@ actor SessionHandle {
     }
 
     private func timeOut(_ turn: TurnState) async {
-        guard await !turn.isEnded else { return }
-        await turn.mark(error: config.turnTimeoutMessage)
-        await endTurn(turn, .failed)
+        guard currentTurn === turn, await !turn.isEnded, await turn.stopOutcome == nil else { return }
+        await stopCurrentTurn(.failed, markError: config.turnTimeoutMessage)
     }
 
     /// The `TurnEnder` implementation. The first terminal state wins the
@@ -940,7 +1180,7 @@ actor SessionHandle {
 
     // MARK: Process supervision
 
-    private func startSupervision(process: any ProcessIO, state: EngineSession) {
+    private func startSupervision(process: any ProcessIO, state: EngineSession, connectionID: UUID) {
         let turnEnder: TurnEnder = { [weak self] turn, outcome in
             await self?.endTurn(turn, outcome)
         }
@@ -970,12 +1210,12 @@ actor SessionHandle {
 
         let stdoutTask = Task.detached { [weak self] in
             for await line in stdoutLines {
-                await self?.route(line, process: process, state: state, turnEnder: turnEnder, isStdout: true)
+                await self?.route(line, process: process, state: state, turnEnder: turnEnder, isStdout: true, connectionID: connectionID)
             }
         }
         let stderrTask = Task.detached { [weak self] in
             for await line in stderrLines {
-                await self?.route(line, process: process, state: state, turnEnder: turnEnder, isStdout: false)
+                await self?.route(line, process: process, state: state, turnEnder: turnEnder, isStdout: false, connectionID: connectionID)
             }
         }
         readers = [stdoutTask, stderrTask]
@@ -986,9 +1226,34 @@ actor SessionHandle {
                 }
             }
             process.closeReaders()
-            _ = await stdoutTask.result
-            _ = await stderrTask.result
-            await self?.processDidExit(status)
+            await self?.joinReadersWithTimeout(stdoutTask, stderrTask, timeout: self?.readerJoinTimeout ?? .milliseconds(500))
+            await self?.processDidExit(status, connectionID: connectionID)
+        }
+    }
+
+    private func isCurrentConnection(_ id: UUID) -> Bool {
+        // Conditional form: only a *replaced* connection is stale. A nil
+        // connection means teardown (shutdown/terminateProcess) already
+        // ran; that exit must still land to settle the awaiting send.
+        guard let conn = connection else { return true }
+        return conn.id == id
+    }
+
+    /// Joins both reader tasks, but resumes after the timeout if a
+    /// grandchild keeps the pipes open past process exit. Ordering is
+    /// preserved (join-then-classify); only the wait is bounded.
+    private func joinReadersWithTimeout(
+        _ a: Task<Void, Never>, _ b: Task<Void, Never>, timeout: Duration
+    ) async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            let once = ResumeOnce(continuation)
+            Task.detached {
+                _ = await a.result
+                _ = await b.result
+                once.resume()
+            }
+            let seconds = Double(timeout.components.seconds) + Double(timeout.components.attoseconds) / 1_000_000_000_000_000_000
+            DispatchQueue.global().asyncAfter(deadline: .now() + seconds) { once.resume() }
         }
     }
 
@@ -997,8 +1262,12 @@ actor SessionHandle {
         process: any ProcessIO,
         state: EngineSession,
         turnEnder: TurnEnder,
-        isStdout: Bool
+        isStdout: Bool,
+        connectionID: UUID
     ) async {
+        // Lines from a replaced connection's readers must not dispatch
+        // into the new turn.
+        guard isCurrentConnection(connectionID) else { return }
         let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         if isStdout {
@@ -1017,16 +1286,25 @@ actor SessionHandle {
             await turn.appendLog(trimmed)
             sink(.log(turn.turnID, trimmed))
             if config.isAuthError(trimmed) {
+                // Keep the process: the failure surfaces via the assistant
+                // message error at agent_settled (see PiEngine). Terminating
+                // here also double-SIGTERMs during shutdown races.
                 await turn.mark(error: EngineError.notAuthenticated(engine).localizedDescription)
-                process.terminate()
             }
         }
     }
 
-    private func processDidExit(_ status: Int32) async {
+    private func processDidExit(_ status: Int32, connectionID: UUID) async {
+        // A replaced connection's late exit must not classify the new
+        // turn/session. Conditional (not strict equality): shutdown and
+        // terminateProcess nil the connection before death and depend on
+        // that exit still landing.
+        if let conn = connection, conn.id != connectionID { return }
         lastExitStatus = status
         // An exit that arrives before the protocol ended the turn classifies it.
         if let turn = currentTurn, await !turn.isEnded {
+            // Actor reentrancy: a replacement send may have interleaved.
+            guard isCurrentConnection(connectionID) else { return }
             if await turn.lastError != nil {
                 await endTurn(turn, .failed)
             } else if status == SIGTERM || status == SIGKILL {
@@ -1039,11 +1317,29 @@ actor SessionHandle {
                 await endTurn(turn, .completed)
             }
         }
+        guard isCurrentConnection(connectionID) else { return }
         await config.onProcessExit(status)
+        guard isCurrentConnection(connectionID) else { return }
         // An exit always wakes a waiting send, even if the protocol had
         // already settled the turn.
         settler?.settle()
         sink(.sessionEnded(didClose ? nil : "The \(engine.title) process exited."))
+    }
+
+    /// Resumes a CheckedContinuation exactly once (reader-join timeout race).
+    private final class ResumeOnce: @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<Void, Never>?
+
+        init(_ continuation: CheckedContinuation<Void, Never>) {
+            self.continuation = continuation
+        }
+
+        func resume() {
+            lock.lock(); defer { lock.unlock() }
+            continuation?.resume()
+            continuation = nil
+        }
     }
 
     /// Resumes the awaiting turn exactly once, when the first of

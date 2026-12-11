@@ -20,5 +20,33 @@ jobs:
       - name: Build
         run: swift build
 
+      - name: Probe script syntax
+        run: zsh -n scripts/probe-protocol.sh
+
       - name: Test
         run: swift test
+
+  package-smoke:
+    name: Package Smoke
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Build app bundle
+        run: ./scripts/build-app.sh release "$RUNNER_TEMP/AskDroid.app"
+
+      - name: Verify signature and plists
+        run: |
+          codesign --verify --deep --strict --verbose=2 "$RUNNER_TEMP/AskDroid.app"
+          plutil -lint "$RUNNER_TEMP/AskDroid.app/Contents/Info.plist"
+          plutil -lint "$RUNNER_TEMP/AskDroid.app/Contents/Resources/PrivacyInfo.xcprivacy"
+          codesign -dvv "$RUNNER_TEMP/AskDroid.app" 2>&1 | grep -E 'Identifier=dev\.askdroid\.app'
+          test "$(plutil -extract CFBundleVersion raw -o - "$RUNNER_TEMP/AskDroid.app/Contents/Info.plist")" = "$(git rev-list --count HEAD)"
+
+      - name: Assert host arch (not universal)
+        run: |
+          test -x "$RUNNER_TEMP/AskDroid.app/Contents/MacOS/AskDroid"
+          lipo -info "$RUNNER_TEMP/AskDroid.app/Contents/MacOS/AskDroid" | grep -q "$(uname -m)"

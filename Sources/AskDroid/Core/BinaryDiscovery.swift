@@ -44,7 +44,11 @@ enum BinaryDiscovery {
             return fileExists(expanded) ? expanded : nil
         }
 
-        if let fromPath = firstOnPath(named: binaryName, fileExists: fileExists) {
+        if let fromPath = firstOnPath(
+            named: binaryName,
+            excluding: EngineSupport.stalePiAgentBins(),
+            fileExists: fileExists
+        ) {
             return fromPath
         }
 
@@ -69,10 +73,11 @@ enum BinaryDiscovery {
     static func firstOnPath(
         named name: String,
         path: String? = ProcessInfo.processInfo.environment["PATH"],
+        excluding: [String] = [],
         fileExists: (String) -> Bool
     ) -> String? {
         let entries = (path ?? "").split(separator: ":").map(String.init)
-        for entry in entries where !entry.isEmpty {
+        for entry in entries where !entry.isEmpty && !excluding.contains(entry) {
             let candidate = (entry as NSString).appendingPathComponent(name)
             if fileExists(candidate) {
                 return candidate

@@ -48,19 +48,19 @@ final class HotkeyCenter {
         let hotKeyID = EventHotKeyID(signature: OSType(0x41534B44), id: 1) // ASKD
         let registerStatus = RegisterEventHotKey(keyCode, modifiers, hotKeyID, GetEventDispatcherTarget(), 0, &hotKeyRef)
         AskLog.line("hotkey carbon install=\(installStatus) register=\(registerStatus) key=\(keyCode) mods=\(modifiers)")
-        if registerStatus != noErr {
+        if installStatus != noErr || registerStatus != noErr {
             AskLog.line("hotkey carbon failed; local monitor is the fallback while AskDroid is focused")
         }
 
         localMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard let self, !self.isRecordingShortcut else { return event }
+            guard let self, !self.isRecordingShortcut, !event.isARepeat else { return event }
             if self.isConfiguredHotkey(event) {
                 self.fire(source: "local")
                 return nil
             }
             return event
         }
-        return registerStatus
+        return installStatus != noErr ? installStatus : registerStatus
     }
 
     func unregister() {

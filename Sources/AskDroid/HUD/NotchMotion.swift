@@ -7,6 +7,11 @@ enum NotchMotion {
     static func conversion(reduceMotion: Bool) -> Animation {
         reduceMotion ? reduced : conversion
     }
+
+    /// Scroll animation for answer follow; nil (instant) under Reduce Motion.
+    static func scroll(reduceMotion: Bool) -> Animation? {
+        reduceMotion ? nil : .easeOut(duration: 0.18)
+    }
 }
 
 struct NotchRadii: Equatable {

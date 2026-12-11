@@ -184,10 +184,15 @@ actor DroidEngine: EngineClient {
         await handle.interruptCurrentTurn()
     }
 
-    func reset(_ handle: SessionHandle) async {
+    func reset(_ handle: SessionHandle) async -> Bool {
         // Safe default: without a live probe of droid's reset semantics, a
         // fresh process is the only way to guarantee cleared context.
-        _ = try? await handle.relaunch()
+        do {
+            try await handle.relaunch()
+            return true
+        } catch {
+            return false
+        }
     }
 
     func close(_ handle: SessionHandle) async {
@@ -272,7 +277,7 @@ actor DroidEngine: EngineClient {
             if let id = stringID(message["id"]), let kind = await session.requestKind(for: id) {
                 await session.fulfillRequest(id: id)
                 switch kind {
-                case .contextStats, .interrupt, .closeSession, .steer, .updateSettings:
+                case .contextStats, .interrupt, .closeSession, .steer(_), .updateSettings, .abort, .clearQueue, .newSession, .sessionName:
                     // Bookkeeping requests must not tear down the session.
                     fatal = false
                 case .initialize, .loadSession:
@@ -352,7 +357,8 @@ actor DroidEngine: EngineClient {
                     onEvent(.contextStats(used: used, limit: limit))
                 }
                 return
-            case .interrupt, .closeSession, .steer:
+            case .interrupt, .closeSession, .steer(_), .abort, .clearQueue, .newSession, .sessionName:
+                // Pi-only kinds; droid never registers them.
                 return
             }
         }

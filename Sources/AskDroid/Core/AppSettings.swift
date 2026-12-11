@@ -145,27 +145,30 @@ struct AppSettings: Equatable, Sendable {
     var resolvedWorkingDirectory: String {
         let trimmed = workingDirectory.trimmingCharacters(in: .whitespacesAndNewlines)
         let path = trimmed.isEmpty ? Self.defaultWorkingDirectory : (trimmed as NSString).expandingTildeInPath
-        return path
+        // A relative path would resolve against the app's cwd ("/" from
+        // Finder); treat it as unset rather than writing into a surprise dir.
+        guard path.hasPrefix("/") else { return Self.defaultWorkingDirectory }
+        return URL(fileURLWithPath: path).standardizedFileURL.path
     }
 
     var resolvedAnswersDirectory: String {
         let trimmed = answersDirectory.trimmingCharacters(in: .whitespacesAndNewlines)
-        let path = trimmed.isEmpty ? Self.defaultAnswersDirectory : trimmed
-        return (path as NSString).expandingTildeInPath
+        let path = trimmed.isEmpty ? Self.defaultAnswersDirectory : (trimmed as NSString).expandingTildeInPath
+        guard path.hasPrefix("/") else { return Self.defaultAnswersDirectory }
+        return URL(fileURLWithPath: path).standardizedFileURL.path
     }
 
-    static func isLegacyHomeWorkingDirectory(_ path: String) -> Bool {
+    static func isLegacyHomeWorkingDirectory(_ path: String, home: String = NSHomeDirectory()) -> Bool {
         let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty || trimmed == "~" { return true }
-        return (trimmed as NSString).expandingTildeInPath == NSHomeDirectory()
+        return SessionHistory.normalizedPath(trimmed) == SessionHistory.normalizedPath(home)
     }
 
-    static func isLegacyHomeAnswersDirectory(_ path: String) -> Bool {
+    static func isLegacyHomeAnswersDirectory(_ path: String, home: String = NSHomeDirectory()) -> Bool {
         let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty { return true }
-        let expanded = (trimmed as NSString).expandingTildeInPath
-        let homeAnswers = (NSHomeDirectory() as NSString).appendingPathComponent("Droid-Answers")
-        return expanded == homeAnswers || trimmed == "~/Droid-Answers" || trimmed == "Droid-Answers"
+        if trimmed.isEmpty || trimmed == "Droid-Answers" { return true }
+        let legacy = (home as NSString).appendingPathComponent("Droid-Answers")
+        return SessionHistory.normalizedPath(trimmed) == SessionHistory.normalizedPath(legacy)
     }
 
     var hotkeyDisplay: String {
@@ -203,24 +206,34 @@ enum SettingsStore {
             settings.autonomy = value
         }
         // Product default moved from Droid's read-only default to high.
-        // Migrate anyone who stored the old implicit default; respect explicit choices.
-        if settings.autonomy == .droidDefault {
+        // Migrate the old implicit default exactly once: without a sentinel,
+        // an explicit "Droid default" choice (stored as "") would be flipped
+        // to .high on every launch, silently escalating autonomy.
+        if settings.autonomy == .droidDefault, !suite.bool(forKey: "autonomyMigrationV1Done") {
             settings.autonomy = .high
             suite.set(settings.autonomy.rawValue, forKey: "autonomy")
+            suite.set(true, forKey: "autonomyMigrationV1Done")
         }
         if let cwd = suite.string(forKey: "workingDirectory"), !cwd.isEmpty {
             settings.workingDirectory = cwd
         }
-        if AppSettings.isLegacyHomeWorkingDirectory(settings.workingDirectory) {
-            settings.workingDirectory = AppSettings.defaultWorkingDirectory
-            suite.set(settings.workingDirectory, forKey: "workingDirectory")
-        }
         if let answers = suite.string(forKey: "answersDirectory"), !answers.isEmpty {
             settings.answersDirectory = answers
         }
-        if AppSettings.isLegacyHomeAnswersDirectory(settings.answersDirectory) {
-            settings.answersDirectory = AppSettings.defaultAnswersDirectory
-            suite.set(settings.answersDirectory, forKey: "answersDirectory")
+        // One-shot legacy migration: normalized comparison catches bypass
+        // variants ("~/", "<home>/", trailing slashes), and the sentinel
+        // (set unconditionally on first post-upgrade load) stops deliberate
+        // later choices of "~" / "~/Droid-Answers" being rewritten forever.
+        if !suite.bool(forKey: "legacyDirectoryMigrationV1Done") {
+            if AppSettings.isLegacyHomeWorkingDirectory(settings.workingDirectory) {
+                settings.workingDirectory = AppSettings.defaultWorkingDirectory
+                suite.set(settings.workingDirectory, forKey: "workingDirectory")
+            }
+            if AppSettings.isLegacyHomeAnswersDirectory(settings.answersDirectory) {
+                settings.answersDirectory = AppSettings.defaultAnswersDirectory
+                suite.set(settings.answersDirectory, forKey: "answersDirectory")
+            }
+            suite.set(true, forKey: "legacyDirectoryMigrationV1Done")
         }
         settings.droidPath = suite.string(forKey: "droidPath") ?? ""
         settings.piPath = suite.string(forKey: "piPath") ?? ""

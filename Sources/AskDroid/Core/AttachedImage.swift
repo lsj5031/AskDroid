@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import ImageIO
 import UniformTypeIdentifiers
 
 struct AttachedImage: Identifiable, Equatable, Sendable {
@@ -23,10 +24,10 @@ struct AttachedImage: Identifiable, Equatable, Sendable {
 
     static func fromPasteboard(_ pasteboard: NSPasteboard = .general) -> [AttachedImage] {
         var images: [AttachedImage] = []
-        var seen = Set<Int>()
+        var seen = Set<Data>()
 
         func append(_ image: AttachedImage?) {
-            guard let image, seen.insert(image.data.hashValue).inserted else { return }
+            guard let image, seen.insert(image.data).inserted else { return }
             images.append(image)
         }
 
@@ -81,20 +82,35 @@ struct AttachedImage: Identifiable, Equatable, Sendable {
 
         var unique: [URL] = []
         var seen = Set<URL>()
-        for url in urls where seen.insert(url.standardizedFileURL).inserted {
+        // Only file URLs: a spoofed .fileURL string must never become a
+        // network fetch or a device read.
+        for url in urls where url.isFileURL && seen.insert(url.standardizedFileURL).inserted {
             unique.append(url)
         }
         return unique
     }
 
+    /// Pasteboard-sourced files are capped before reading so a huge file
+    /// or FIFO/device cannot OOM or block the main actor. Matches the
+    /// 5 MB per-image cap AskSession enforces after load.
+    static let maxPasteboardFileBytes = 5 * 1024 * 1024
+
     static func fromFileURL(_ url: URL) -> AttachedImage? {
+        guard url.isFileURL else { return nil }
         let resolved = url.standardizedFileURL
-        guard let data = try? Data(contentsOf: resolved) else { return nil }
+        let values = try? resolved.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+        guard values?.isRegularFile == true,
+              let size = values?.fileSize, size <= maxPasteboardFileBytes,
+              let data = try? Data(contentsOf: resolved)
+        else { return nil }
         let type = UTType(filenameExtension: resolved.pathExtension.lowercased())
         return fromData(data, hintedType: mimeType(for: type), filename: resolved.lastPathComponent)
     }
 
     static func fromNSImage(_ image: NSImage, filename: String? = nil) -> AttachedImage? {
+        for rep in image.representations where rep.pixelsWide > 0 && rep.pixelsHigh > 0 {
+            if Int64(rep.pixelsWide) * Int64(rep.pixelsHigh) > Int64(maxImagePixels) { return nil }
+        }
         guard image.size.width > 0, image.size.height > 0,
               let tiff = image.tiffRepresentation,
               let bitmap = NSBitmapImageRep(data: tiff),
@@ -110,15 +126,41 @@ struct AttachedImage: Identifiable, Equatable, Sendable {
         )
     }
 
-    static func fromData(_ data: Data, hintedType: String?, filename: String? = nil) -> AttachedImage? {
-        let sniffed = sniffMediaType(data)
-        let hinted = normalizeMediaType(hintedType)
-        let mediaType = sniffed ?? hinted
-        guard let mediaType else {
-            if let image = NSImage(data: data) {
-                return fromNSImage(image, filename: filename)
+    static let maxPixelDimension = 16_384
+    static let maxImagePixels = 50_000_000
+
+    /// Header-only pixel check (CGImageSource properties, no decode):
+    /// bounds decompression bombs before any NSImage decode. Fail-open
+    /// when properties are unavailable — sniff-or-decode below governs.
+    static func exceedsPixelCap(_ data: Data) -> Bool {
+        // Manual PNG IHDR dims: CGImageSource yields no properties for
+        // header-only/truncated PNGs, but IHDR alone declares the size.
+        let pngSignature: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+        if data.count >= 24, data.prefix(8).elementsEqual(pngSignature) {
+            func be32(_ offset: Int) -> Int {
+                (Int(data[offset]) << 24) | (Int(data[offset + 1]) << 16) | (Int(data[offset + 2]) << 8) | Int(data[offset + 3])
             }
-            return nil
+            let w = be32(16), h = be32(20)
+            if w > maxPixelDimension || h > maxPixelDimension || Int64(w) * Int64(h) > Int64(maxImagePixels) { return true }
+        }
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return false }
+        for i in 0..<CGImageSourceGetCount(source) {
+            guard let props = CGImageSourceCopyPropertiesAtIndex(source, i, nil) as? [CFString: Any],
+                  let w = props[kCGImagePropertyPixelWidth] as? Int,
+                  let h = props[kCGImagePropertyPixelHeight] as? Int else { continue }
+            if w > maxPixelDimension || h > maxPixelDimension || Int64(w) * Int64(h) > Int64(maxImagePixels) { return true }
+        }
+        return false
+    }
+
+    static func fromData(_ data: Data, hintedType: String?, filename: String? = nil) -> AttachedImage? {
+        if exceedsPixelCap(data) { return nil }
+        // The hint is not evidence: sniffed type wins; sniff failure
+        // requires a successful decode (transcoded to PNG). This rejects
+        // non-image bytes renamed to an image extension.
+        guard let mediaType = sniffMediaType(data) else {
+            guard let image = NSImage(data: data) else { return nil }
+            return fromNSImage(image, filename: filename)
         }
         if needsTranscode(mediaType) {
             guard let image = NSImage(data: data) else { return nil }

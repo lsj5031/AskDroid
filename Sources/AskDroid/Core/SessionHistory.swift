@@ -9,6 +9,8 @@ struct SessionSummary: Identifiable, Equatable, Sendable {
     let firstPrompt: String?
     let lastActivity: Date
     let workingDirectory: String
+    /// Exact up to the summarize scan cap; beyond it a lower bound over
+    /// the scanned prefix.
     let messageCount: Int
     /// The session's folder (and, for Pi, its file) still exists. Pi
     /// silently starts a brand-new session for a missing `--session` path,
@@ -44,21 +46,23 @@ enum SessionHistory {
         let manager = FileManager.default
         guard let enumerator = manager.enumerator(
             at: root,
-            includingPropertiesForKeys: [.contentModificationDateKey, .isRegularFileKey],
+            includingPropertiesForKeys: [.contentModificationDateKey, .isRegularFileKey, .isSymbolicLinkKey],
             options: [.skipsPackageDescendants]
         ) else { return [] }
 
         var files: [(url: URL, modified: Date)] = []
         for case let url as URL in enumerator where url.pathExtension == "jsonl" {
-            let values = try? url.resourceValues(forKeys: [.contentModificationDateKey, .isRegularFileKey])
-            guard values?.isRegularFile == true else { continue }
+            let values = try? url.resourceValues(forKeys: [.contentModificationDateKey, .isRegularFileKey, .isSymbolicLinkKey])
+            // A symlink planted in the sessions store must not redirect
+            // resume (pi --session <path>) outside the store.
+            guard values?.isRegularFile == true, values?.isSymbolicLink != true else { continue }
             files.append((url, values?.contentModificationDate ?? .distantPast))
         }
         // Sorting by mtime first means only the newest files get opened;
         // the stores hold hundreds of sessions.
         files.sort { $0.modified != $1.modified ? $0.modified > $1.modified : $0.url.path < $1.url.path }
 
-        let wanted = workspace.map(normalizedPath)
+        let wanted = workspace.map { normalizedPath($0) }
         var seen = Set<String>()
         var results: [SessionSummary] = []
         for file in files {
@@ -73,10 +77,15 @@ enum SessionHistory {
 
     /// `workspace` must already be `normalizedPath`-ed; a mismatch returns
     /// nil before the body is scanned.
-    static func summarize(_ url: URL, engine: Engine, modified: Date, workspace: String? = nil) -> SessionSummary? {
+    static let maxSummaryScanBytes = 8 * 1024 * 1024
+
+    static func summarize(_ url: URL, engine: Engine, modified: Date, workspace: String? = nil,
+                          maxScannedBytes: Int = maxSummaryScanBytes) -> SessionSummary? {
         guard let data = try? Data(contentsOf: url, options: .mappedIfSafe) else { return nil }
         let newline = UInt8(ascii: "\n")
         let headerEnd = data.firstIndex(of: newline) ?? data.endIndex
+        // A >1 MiB first line is not a session file (headers are small JSON).
+        guard headerEnd - data.startIndex <= 1024 * 1024 else { return nil }
         guard let header = object(data[data.startIndex..<headerEnd]),
               let cwd = header["cwd"] as? String, !cwd.isEmpty
         else { return nil }
@@ -99,10 +108,22 @@ enum SessionHistory {
             headerTitle = clean(header["title"] as? String).flatMap { $0 == "New Session" ? nil : $0 }
         }
 
+        // Bounded scan: only complete lines within the cap (never parse a
+        // partial trailing line). Degradation past the cap is cosmetic:
+        // partial count, possibly a missed late rename.
+        let capEnd = min(data.endIndex, headerEnd + maxScannedBytes)
+        var scanEnd = capEnd
+        if capEnd < data.endIndex {
+            if let lastNewline = data[headerEnd..<capEnd].lastIndex(of: newline) {
+                scanEnd = lastNewline
+            } else {
+                scanEnd = headerEnd
+            }
+        }
         var messageCount = 0
         var firstPrompt: String?
         var piName: String?
-        for line in data[headerEnd...].split(separator: newline, omittingEmptySubsequences: true) {
+        for line in data[headerEnd..<scanEnd].split(separator: newline, omittingEmptySubsequences: true) {
             switch entryType(line) {
             case "message":
                 guard let entry = object(line), let message = entry["message"] as? [String: Any] else { continue }
@@ -125,14 +146,17 @@ enum SessionHistory {
         let title = (engine == .pi ? piName : headerTitle) ?? firstPrompt ?? untitled
         let manager = FileManager.default
         var isDirectory: ObjCBool = false
-        let folderExists = manager.fileExists(atPath: cwd, isDirectory: &isDirectory) && isDirectory.boolValue
+        // Store the expanded cwd: engines use it verbatim as the process
+        // cwd and for existence checks, where a "~/" prefix would fail.
+        let expandedCwd = (cwd as NSString).expandingTildeInPath
+        let folderExists = manager.fileExists(atPath: expandedCwd, isDirectory: &isDirectory) && isDirectory.boolValue
         return SessionSummary(
             engine: engine,
             reference: reference,
             title: title,
             firstPrompt: firstPrompt,
             lastActivity: modified,
-            workingDirectory: cwd,
+            workingDirectory: expandedCwd,
             messageCount: messageCount,
             isAvailable: folderExists && (engine != .pi || manager.fileExists(atPath: url.path))
         )
@@ -185,15 +209,30 @@ enum SessionHistory {
         return collapsed.isEmpty ? nil : collapsed
     }
 
-    /// Case-folded, symlink-resolved, no trailing slash: Pi records
-    /// `/private/tmp` where settings may say `/tmp`, and APFS is
-    /// case-insensitive by default.
-    static func normalizedPath(_ path: String) -> String {
+    /// Symlink-resolved, no trailing slash, case-folded only on
+    /// case-insensitive volumes: Pi records `/private/tmp` where settings
+    /// may say `/tmp`. Lowercasing unconditionally would conflate
+    /// `/Foo` and `/foo` on case-sensitive volumes.
+    static func normalizedPath(_ path: String, volumeIsCaseInsensitive: Bool? = nil) -> String {
         let expanded = (path as NSString).expandingTildeInPath
         var resolved = URL(fileURLWithPath: expanded).standardizedFileURL.resolvingSymlinksInPath().path
         while resolved.count > 1, resolved.hasSuffix("/") {
             resolved.removeLast()
         }
-        return resolved.lowercased()
+        let insensitive = volumeIsCaseInsensitive ?? isCaseInsensitiveVolume(forPath: resolved)
+        return insensitive ? resolved.lowercased() : resolved
+    }
+
+    private static func isCaseInsensitiveVolume(forPath path: String) -> Bool {
+        var url = URL(fileURLWithPath: path)
+        while !FileManager.default.fileExists(atPath: url.path), url.path != "/" {
+            url = url.deletingLastPathComponent()
+        }
+        // No public volume query at our deployment target: probe by asking
+        // for a case variant of an existing ancestor. A variant that differs
+        // from the real path can only exist on a case-insensitive volume.
+        let variants = [url.path.uppercased(), url.path.lowercased()].filter { $0 != url.path }
+        if variants.contains(where: { FileManager.default.fileExists(atPath: $0) }) { return true }
+        return variants.isEmpty
     }
 }

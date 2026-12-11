@@ -11,6 +11,33 @@ python3 - "$DROID_BIN" <<'PY'
 import json, os, subprocess, sys, time
 
 droid = sys.argv[1]
+# Mirror EngineSupport.augmentedEnvironment: pi session vars must not leak
+# into a nested CLI (they redirect pi config and poison PATH). Lists must
+# stay in sync with EngineSupport.piSessionEnvironmentKeys /
+# piConfigEnvironmentKeys. Config scrub is session-marker-gated, exactly
+# like the Swift side — deliberate launchctl-set dirs are honored.
+SESSION_KEYS = ["PI_SESSION_ID", "PI_SESSION_FILE", "PI_PROVIDER", "PI_MODEL", "PI_REASONING_LEVEL"]
+CONFIG_KEYS = ["PI_CODING_AGENT_DIR", "PI_CODING_AGENT_SESSION_DIR", "PI_PACKAGE_DIR",
+               "PI_MANAGED_INSTALL_ROOT", "TAU_CODING_AGENT_DIR", "TAU_CODING_AGENT_SESSION_DIR"]
+env = dict(os.environ)
+from_pi = any(env.get(k) for k in SESSION_KEYS)
+for k in SESSION_KEYS:
+    env.pop(k, None)
+stale_bins = []
+if from_pi:
+    for k in CONFIG_KEYS:
+        env.pop(k, None)
+    own_bin = os.path.expanduser("~/.pi/agent/bin")
+    for k in ("PI_CODING_AGENT_DIR", "TAU_CODING_AGENT_DIR"):
+        d = os.environ.get(k)
+        if d:
+            b = os.path.expanduser(d) + "/bin"
+            if b != own_bin:
+                stale_bins.append(b)
+if not env.get("HOME"):
+    env["HOME"] = os.path.expanduser("~")
+if stale_bins and env.get("PATH"):
+    env["PATH"] = ":".join(p for p in env["PATH"].split(":") if p not in stale_bins)
 proc = subprocess.Popen(
     [droid, "exec", "--input-format", "stream-jsonrpc", "--output-format", "stream-jsonrpc"],
     stdin=subprocess.PIPE,
@@ -18,6 +45,7 @@ proc = subprocess.Popen(
     stderr=subprocess.PIPE,
     text=True,
     cwd=os.path.expanduser("~"),
+    env=env,
 )
 
 def send(obj):

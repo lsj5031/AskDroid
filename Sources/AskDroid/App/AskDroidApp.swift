@@ -166,6 +166,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     public func applicationWillTerminate(_ notification: Notification) {
+        session.persistSettings()
         HotkeyCenter.shared.unregister()
         AskLog.line("terminate")
     }
@@ -185,6 +186,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             AskLog.line("after hotkey \(self.panel?.debugDescription ?? "nil")")
         }
         if status != noErr {
+            session.invalidateAppliedHotkey()
             session.notice = "Could not exclusively register \(session.settings.hotkeyDisplay). Another app may already own that shortcut."
             session.hotkeyError = "\(session.settings.hotkeyDisplay) is already in use by another app. Choose another shortcut."
             AskLog.line("hotkey register failed status=\(status)")

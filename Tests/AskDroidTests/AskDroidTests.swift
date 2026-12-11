@@ -641,7 +641,12 @@ private final class MockProcess: DroidProcessIO, @unchecked Sendable {
     private var exited = false
     private(set) var written: [String] = []
     private(set) var terminated = false
+    private(set) var terminateCount = 0
+    var holdsPipesOpenAfterExit = false
     private var readersClosed = false
+    /// When set, closeReaders() marks readers closed but keeps pipes open,
+    /// so the death-watch blocks joining readers until EOF is released.
+    var holdReaderEOF = false
 
     init() {
         standardOutput = stdoutPipe.fileHandleForReading
@@ -673,10 +678,14 @@ private final class MockProcess: DroidProcessIO, @unchecked Sendable {
         if !exited {
             exited = true
             exitStatus = SIGTERM
+            terminateCount += 1
         }
+        let holdPipes = holdsPipesOpenAfterExit
         lock.unlock()
-        try? stdoutPipe.fileHandleForWriting.close()
-        try? stderrPipe.fileHandleForWriting.close()
+        if !holdPipes {
+            try? stdoutPipe.fileHandleForWriting.close()
+            try? stderrPipe.fileHandleForWriting.close()
+        }
         if needsSignal { exitSemaphore.signal() }
     }
 
@@ -705,7 +714,9 @@ private final class MockProcess: DroidProcessIO, @unchecked Sendable {
     func closeReaders() {
         lock.lock()
         readersClosed = true
+        let hold = holdReaderEOF
         lock.unlock()
+        guard !hold else { return }
         closeStdout()
         closeStderr()
     }
@@ -725,6 +736,8 @@ private final class MockLauncher: DroidProcessLaunching, @unchecked Sendable {
     struct Launch {
         let arguments: [String]
         let cwd: String
+        let executable: String
+        let environment: [String: String]
     }
 
     private let lock = NSLock()
@@ -753,7 +766,7 @@ private final class MockLauncher: DroidProcessLaunching, @unchecked Sendable {
         let process = MockProcess()
         lock.lock()
         storage.append(process)
-        launchStorage.append(Launch(arguments: arguments, cwd: cwd))
+        launchStorage.append(Launch(arguments: arguments, cwd: cwd, executable: executable, environment: environment))
         lock.unlock()
         return process
     }
@@ -1364,6 +1377,52 @@ final class RealDroidIntegrationTests: XCTestCase {
 }
 
 @MainActor
+final class RealPiIntegrationTests: XCTestCase {
+    /// Real pi through the production engine/launcher with a poisoned
+    /// pi-shell environment. Skipped unless ASKDROID_INTEGRATION=1 and
+    /// ASKDROID_REAL_PI_MODEL is set (no portable default model).
+    func testRealPiIgnoresInheritedAgentDir() async throws {
+        let processEnv = ProcessInfo.processInfo.environment
+        guard processEnv["ASKDROID_INTEGRATION"] == "1" else {
+            throw XCTSkip("Set ASKDROID_INTEGRATION=1 to run against the real pi CLI")
+        }
+        guard let model = processEnv["ASKDROID_REAL_PI_MODEL"], !model.isEmpty else {
+            throw XCTSkip("Set ASKDROID_REAL_PI_MODEL (e.g. provider/model) for the real-pi test")
+        }
+        guard BinaryDiscovery.resolve(engine: .pi, override: processEnv["ASKDROID_REAL_PI_PATH"] ?? "",
+                                      fileExists: { FileManager.default.fileExists(atPath: $0) }) != nil else {
+            throw XCTSkip("pi binary not found")
+        }
+        // Poison inherited env (the P0-1 repro): empty agent dir + stale session vars.
+        let poisonDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(atPath: poisonDir.path, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: poisonDir) }
+        let poisoned = ["PI_CODING_AGENT_DIR": poisonDir.path, "PI_MODEL": "stale/model", "PI_SESSION_ID": "probe"]
+        let saved = poisoned.keys.map { ($0, ProcessInfo.processInfo.environment[$0]) }
+        for (k, v) in poisoned { setenv(k, v, 1) }
+        defer { for (k, old) in saved { if let old { setenv(k, old, 1) } else { unsetenv(k) } } }
+
+        let engine = PiEngine()
+        let box = EventBox()
+        var settings = AppSettings.default
+        settings.modelOverride = model
+        settings.answersDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString).path
+        await runEngine(engine, request: EngineRequest(prompt: "Reply with exactly: ok", images: [], settings: settings), box: box)
+
+        let failure = box.snapshot().compactMap { event -> String? in
+            if case .failed(_, let m) = event { return m }; return nil }.last
+        XCTAssertNil(failure, "run failed: \(failure ?? "")")
+        let result = box.snapshot().compactMap { event -> EngineResult? in
+            if case .completed(_, let r) = event { return r }; return nil }.last
+        let logLines = box.snapshot().compactMap { event -> String? in
+            if case .log(_, let t) = event { return t }; return nil }
+        XCTAssertNotNil(result, "no completion event; log: \(logLines)")
+        XCTAssertFalse(result?.text.isEmpty ?? true, "empty answer")
+    }
+}
+
+@MainActor
 final class AskSessionTests: XCTestCase {
     override func setUp() {
         super.setUp()
@@ -1658,7 +1717,12 @@ final class AskSessionTests: XCTestCase {
 
         session.startNewConversation()
         _ = await waitForWritten(process, contains: #""type":"new_session""#)
-        XCTAssertTrue(session.transcript.isEmpty, "transcript survived a new conversation")
+        XCTAssertFalse(session.transcript.isEmpty, "transcript cleared before reset confirmed")
+        let resetID = requestID(process, containing: #""type":"new_session""#)
+        XCTAssertNotNil(resetID)
+        process.feedStdout("{\"id\":\"\(resetID ?? "")\",\"type\":\"response\",\"command\":\"new_session\",\"success\":true,\"data\":{\"cancelled\":false}}")
+        let cleared = await waitForSession { session.transcript.isEmpty }
+        XCTAssertTrue(cleared, "transcript survived a confirmed new conversation")
         XCTAssertEqual(session.phase, .composing)
         XCTAssertEqual(launcher.count, 1, "reset relaunched the CLI")
         XCTAssertFalse(process.terminated, "reset killed the process")
@@ -1672,6 +1736,66 @@ final class AskSessionTests: XCTestCase {
         _ = await waitForSession { session.transcript.count == 1 && session.transcript[0].status == .completed }
         XCTAssertEqual(session.transcript[0].answer, "Two")
         XCTAssertEqual(launcher.count, 1)
+    }
+
+    func testSubmitDuringPendingResetSurvivesConfirmedReset() async {
+        let launcher = MockLauncher()
+        let session = makeSession(launcher: launcher, engine: .pi)
+        session.isExpanded = true
+        session.prompt = "first"
+        session.submit()
+
+        _ = await waitFor { launcher.count >= 1 }
+        let process = launcher.processes[0]
+        _ = await waitForWritten(process, contains: #""type":"prompt""#)
+        feedPiTurn(process, delta: "One")
+        _ = await waitForSession { session.transcript.first?.status == .completed }
+
+        session.startNewConversation()
+        _ = await waitForWritten(process, contains: #""type":"new_session""#)
+        // Submit while the reset is still unconfirmed.
+        session.prompt = "during reset"
+        session.submit()
+        XCTAssertEqual(session.transcript.count, 2)
+
+        let resetID = requestID(process, containing: #""type":"new_session""#)
+        process.feedStdout("{\"id\":\"\(resetID ?? "")\",\"type\":\"response\",\"command\":\"new_session\",\"success\":true,\"data\":{\"cancelled\":false}}")
+        let sent = await waitForWritten(process, contains: "during reset")
+        XCTAssertTrue(sent, "the queued prompt must follow the confirmed reset")
+        let dropped = await waitForSession { session.transcript.count == 1 }
+        XCTAssertTrue(dropped, "only the pre-reset turn may be dropped")
+        XCTAssertEqual(session.transcript.first?.question, "during reset")
+
+        feedPiTurn(process, delta: "Two")
+        _ = await waitForSession { session.transcript.first?.status == .completed }
+        XCTAssertEqual(session.transcript.first?.answer, "Two")
+        XCTAssertEqual(session.transcript.count, 1)
+    }
+
+    func testPiStartNewConversationCancelledRetainsTranscript() async {
+        let launcher = MockLauncher()
+        let session = makeSession(launcher: launcher, engine: .pi)
+        session.isExpanded = true
+        session.prompt = "first"
+        session.submit()
+
+        _ = await waitFor { launcher.count >= 1 }
+        let process = launcher.processes[0]
+        _ = await waitForWritten(process, contains: #""type":"prompt""#)
+        feedPiTurn(process, delta: "One")
+        _ = await waitForSession { session.transcript.first?.status == .completed }
+        XCTAssertEqual(session.transcript.count, 1)
+
+        session.startNewConversation()
+        _ = await waitForWritten(process, contains: #""type":"new_session""#)
+        let resetID = requestID(process, containing: #""type":"new_session""#)
+        process.feedStdout("{\"id\":\"\(resetID ?? "")\",\"type\":\"response\",\"command\":\"new_session\",\"success\":true,\"data\":{\"cancelled\":true}}")
+        let noticed = await waitForSession { session.notice != nil }
+        XCTAssertTrue(noticed, "vetoed reset must surface a notice")
+        XCTAssertEqual(session.transcript.count, 1, "vetoed reset must retain the transcript")
+        XCTAssertEqual(session.transcript.first?.answer, "One")
+        XCTAssertEqual(launcher.count, 1)
+        XCTAssertFalse(process.terminated)
     }
 
     func testPerTurnLogDoesNotLeakIntoNextTurnDiagnostics() async {
@@ -2677,53 +2801,85 @@ final class PiEngineStateMachineTests: XCTestCase {
         XCTAssertTrue(activities.contains("Reading files…"))
     }
 
-    func testPiPromptRejectedEmitsFailure() async {
+    func testPiPromptRejectedEmitsFailure() async throws {
+        // Persistent session: a rejected prompt ends the turn immediately
+        // (no agent_settled follows a rejection) and the process survives
+        // for the next turn.
         let launcher = MockLauncher()
         let engine = PiEngine(launcher: launcher, fileExists: { _ in true })
         let box = EventBox()
+        let settings = Self.makeMultiTurnSettings()
+        let handle = try await startSession(engine, settings: settings, box: box)
+        let process = launcher.processes[0]
 
-        let driver = Task.detached {
-            await waitForProcesses(launcher, count: 1)
-            let process = launcher.processes[0]
-            process.feedStdout(#"{"id":"1","type":"response","command":"prompt","success":false,"error":"Invalid model name"}"#)
-            process.closeStdout()
-            process.closeStderr()
-            process.setExit(1)
+        let turn1 = UUID()
+        let send1 = Task.detached {
+            await engine.send(EngineRequest(prompt: "hi", images: [], settings: settings), turnID: turn1, to: handle)
         }
+        _ = await waitForWritten(process, contains: #""type":"prompt""#)
+        process.feedStdout(#"{"id":"1","type":"response","command":"prompt","success":false,"error":"Invalid model name"}"#)
+        await send1.value
 
-        await runEngine(engine, request: EngineRequest(prompt: "hi", images: [], settings: Self.makeSettings()), box: box)
-        await driver.value
-
-        let failure = box.snapshot().compactMap { event -> String? in
-            if case .failed(_, let m) = event { return m }
+        let failures = box.snapshot().compactMap { event -> String? in
+            if case .failed(let id, let m) = event, id == turn1 { return m }
             return nil
-        }.last
-        XCTAssertEqual(failure, "Invalid model name")
+        }
+        XCTAssertEqual(failures, ["Invalid model name"])
+        XCTAssertFalse(process.terminated, "prompt rejection must not kill the process")
+        XCTAssertEqual(launcher.count, 1)
+
+        let turn2 = UUID()
+        let send2 = Task.detached {
+            await engine.send(EngineRequest(prompt: "again", images: [], settings: settings), turnID: turn2, to: handle)
+        }
+        _ = await waitFor { writtenCount(process, containing: #""type":"prompt""#) >= 2 }
+        feedTurn(process, deltas: ["recovered"])
+        await send2.value
+        XCTAssertFalse(process.terminated)
+        await engine.close(handle)
     }
 
-    func testPiExtensionErrorEmitsFailure() async {
+    func testPiExtensionErrorEmitsFailure() async throws {
+        // Persistent session: extension_error fails the turn at
+        // agent_settled (not via process exit) and the process survives.
         let launcher = MockLauncher()
         let engine = PiEngine(launcher: launcher, fileExists: { _ in true })
         let box = EventBox()
+        let settings = Self.makeMultiTurnSettings()
+        let handle = try await startSession(engine, settings: settings, box: box)
+        let process = launcher.processes[0]
 
-        let driver = Task.detached {
-            await waitForProcesses(launcher, count: 1)
-            let process = launcher.processes[0]
-            process.feedStdout(#"{"id":"1","type":"response","command":"prompt","success":true}"#)
-            process.feedStdout(#"{"type":"extension_error","error":"Hook error in session"}"#)
-            process.closeStdout()
-            process.closeStderr()
-            process.setExit(1)
+        let turn1 = UUID()
+        let send1 = Task.detached {
+            await engine.send(EngineRequest(prompt: "hi", images: [], settings: settings), turnID: turn1, to: handle)
         }
-
-        await runEngine(engine, request: EngineRequest(prompt: "hi", images: [], settings: Self.makeSettings()), box: box)
-        await driver.value
-
-        let failure = box.snapshot().compactMap { event -> String? in
-            if case .failed(_, let m) = event { return m }
+        _ = await waitForWritten(process, contains: #""type":"prompt""#)
+        process.feedStdout(#"{"id":"1","type":"response","command":"prompt","success":true}"#)
+        process.feedStdout(#"{"type":"extension_error","error":"Hook error in session"}"#)
+        try? await Task.sleep(for: .milliseconds(150))
+        let failuresBeforeSettled = box.snapshot().compactMap { event -> String? in
+            if case .failed(let id, let m) = event, id == turn1 { return m }
             return nil
-        }.last
-        XCTAssertEqual(failure, "Hook error in session")
+        }
+        XCTAssertTrue(failuresBeforeSettled.isEmpty, "extension_error must not fail before agent_settled: \(failuresBeforeSettled)")
+        process.feedStdout(#"{"type":"agent_settled"}"#)
+        await send1.value
+
+        let failures = box.snapshot().compactMap { event -> String? in
+            if case .failed(let id, let m) = event, id == turn1 { return m }
+            return nil
+        }
+        XCTAssertEqual(failures, ["Hook error in session"])
+        XCTAssertFalse(process.terminated, "extension_error must not kill the process")
+
+        let turn2 = UUID()
+        let send2 = Task.detached {
+            await engine.send(EngineRequest(prompt: "again", images: [], settings: settings), turnID: turn2, to: handle)
+        }
+        _ = await waitFor { writtenCount(process, containing: #""type":"prompt""#) >= 2 }
+        feedTurn(process, deltas: ["recovered"])
+        await send2.value
+        await engine.close(handle)
     }
 
     func testPiAutoRetryEndFailureEmitsError() async {
@@ -2783,28 +2939,41 @@ final class PiEngineStateMachineTests: XCTestCase {
         XCTAssertEqual(failure, EngineError.cancelled.localizedDescription)
     }
 
-    func testPiAuthErrorOnStderr() async {
+    func testPiAuthErrorOnStderr() async throws {
+        // Persistent session: mid-turn stderr auth marks the turn but does
+        // not terminate; the failure lands at agent_settled.
         let launcher = MockLauncher()
         let engine = PiEngine(launcher: launcher, fileExists: { _ in true })
         let box = EventBox()
+        let settings = Self.makeMultiTurnSettings()
+        let handle = try await startSession(engine, settings: settings, box: box)
+        let process = launcher.processes[0]
 
-        let driver = Task.detached {
-            await waitForProcesses(launcher, count: 1)
-            let process = launcher.processes[0]
-            process.feedStderr("503: auth_unavailable: no auth available")
-            process.closeStdout()
-            process.closeStderr()
-            process.setExit(1)
+        let turn1 = UUID()
+        let send1 = Task.detached {
+            await engine.send(EngineRequest(prompt: "hi", images: [], settings: settings), turnID: turn1, to: handle)
         }
+        _ = await waitForWritten(process, contains: #""type":"prompt""#)
+        process.feedStderr("503: auth_unavailable: no auth available")
+        try? await Task.sleep(for: .milliseconds(150))
+        XCTAssertFalse(process.terminated, "stderr auth must not terminate mid-turn")
+        process.feedStdout(#"{"type":"agent_settled"}"#)
+        await send1.value
 
-        await runEngine(engine, request: EngineRequest(prompt: "hi", images: [], settings: Self.makeSettings()), box: box)
-        await driver.value
-
-        let failure = box.snapshot().compactMap { event -> String? in
-            if case .failed(_, let m) = event { return m }
+        let failures = box.snapshot().compactMap { event -> String? in
+            if case .failed(let id, let m) = event, id == turn1 { return m }
             return nil
-        }.last
-        XCTAssertEqual(failure, EngineError.notAuthenticated(Engine.pi).localizedDescription)
+        }
+        XCTAssertEqual(failures, [EngineError.notAuthenticated(Engine.pi).localizedDescription])
+
+        let turn2 = UUID()
+        let send2 = Task.detached {
+            await engine.send(EngineRequest(prompt: "again", images: [], settings: settings), turnID: turn2, to: handle)
+        }
+        _ = await waitFor { writtenCount(process, containing: #""type":"prompt""#) >= 2 }
+        feedTurn(process, deltas: ["recovered"])
+        await send2.value
+        await engine.close(handle)
     }
 
     // MARK: Multi-turn on one process
@@ -2818,6 +2987,27 @@ final class PiEngineStateMachineTests: XCTestCase {
         return settings
     }
 
+    /// Feeds a correlated get_session_stats response: waits for the
+    /// engine request write, extracts its id, replies with that id.
+    private func feedStatsResponse(
+        _ process: MockProcess,
+        occurrence: Int,
+        tokens: Int?,
+        window: Int?
+    ) async {
+        _ = await waitFor { writtenCount(process, containing: "get_session_stats") >= occurrence }
+        let lines = process.written.filter { $0.contains("get_session_stats") }
+        guard let line = lines.last,
+              let object = (try? JSONSerialization.jsonObject(with: Data(line.utf8))) as? [String: Any],
+              let id = object["id"] as? String else {
+            XCTFail("no get_session_stats request id")
+            return
+        }
+        let tokensJSON = tokens.map(String.init) ?? "null"
+        let windowJSON = window.map(String.init) ?? "null"
+        let response = "{\"id\":\"" + id + "\",\"type\":\"response\",\"command\":\"get_session_stats\",\"success\":true,\"data\":{\"contextUsage\":{\"tokens\":" + tokensJSON + ",\"contextWindow\":" + windowJSON + "}}}"
+        process.feedStdout(response)
+    }
     private func feedTurn(
         _ process: MockProcess,
         deltas: [String],
@@ -2849,9 +3039,9 @@ final class PiEngineStateMachineTests: XCTestCase {
             await engine.send(EngineRequest(prompt: "one", images: [], settings: settings), turnID: turn1, to: handle)
         }
         await waitForWritten(process, contains: #""type":"prompt""#)
-        feedTurn(process, deltas: ["Hello ", "from Pi!"], statsResponse:
-            #"{"type":"response","command":"get_session_stats","success":true,"data":{"contextUsage":{"tokens":60000,"contextWindow":200000,"percent":30}}}"#)
+        feedTurn(process, deltas: ["Hello ", "from Pi!"])
         await send1.value
+        await feedStatsResponse(process, occurrence: 1, tokens: 60000, window: 200000)
 
         // Turn 2 rides the same process.
         let turn2 = UUID()
@@ -2861,9 +3051,9 @@ final class PiEngineStateMachineTests: XCTestCase {
         let sawSecondPrompt = await waitFor { writtenCount(process, containing: #""type":"prompt""#) >= 2 }
         XCTAssertTrue(sawSecondPrompt, "second turn never sent a prompt")
         // Null contextUsage fields right after compaction must not emit.
-        feedTurn(process, deltas: ["World"], statsResponse:
-            #"{"type":"response","command":"get_session_stats","success":true,"data":{"contextUsage":{"tokens":null,"contextWindow":200000,"percent":null}}}"#)
+        feedTurn(process, deltas: ["World"])
         await send2.value
+        await feedStatsResponse(process, occurrence: 2, tokens: nil, window: 200000)
 
         XCTAssertEqual(launcher.count, 1, "a second CLI process was launched")
         XCTAssertFalse(process.terminated, "process was killed between turns")
@@ -2901,10 +3091,23 @@ final class PiEngineStateMachineTests: XCTestCase {
         }
         await waitForWritten(process, contains: #""type":"prompt""#)
 
-        await engine.interrupt(handle)
+        let interruptTask = Task { await engine.interrupt(handle) }
+        _ = await waitForWritten(process, contains: #""type":"clear_queue""#)
+        let clearID = requestID(process, containing: #""type":"clear_queue""#)
+        process.feedStdout("{\"id\":\"\(clearID ?? "")\",\"type\":\"response\",\"command\":\"clear_queue\",\"success\":true,\"data\":{\"steering\":[],\"followUp\":[]}}")
+        _ = await waitForWritten(process, contains: #""type":"abort""#)
+        let abortID = requestID(process, containing: #""type":"abort""#)
+        process.feedStdout("{\"id\":\"\(abortID ?? "")\",\"type\":\"response\",\"command\":\"abort\",\"success\":true}")
+        process.feedStdout(#"{"type":"agent_settled","aborted":true}"#)
+        await interruptTask.value
 
-        // Abort is protocol bytes, not a kill.
-        XCTAssertTrue(process.written.joined().contains(#""type":"abort""#))
+        // Abort is protocol bytes, not a kill; clear_queue precedes abort.
+        let joinedWrites = process.written.joined(separator: "\n")
+        if let clearRange = joinedWrites.range(of: "clear_queue"), let abortRange = joinedWrites.range(of: #""type":"abort""#) {
+            XCTAssertTrue(clearRange.lowerBound < abortRange.lowerBound, "clear_queue must be written before abort")
+        } else {
+            XCTFail("missing clear_queue/abort writes: \(process.written)")
+        }
         XCTAssertFalse(process.terminated, "interrupt terminated the process")
         await send1.value
 
@@ -2993,19 +3196,24 @@ final class PiEngineStateMachineTests: XCTestCase {
             await engine.send(EngineRequest(prompt: "one", images: [], settings: settings), turnID: turn1, to: handle)
         }
         await waitForWritten(process, contains: #""type":"prompt""#)
+        feedTurn(process, deltas: ["one"])
+        await send1.value
 
-        // Documented shape.
-        process.feedStdout(
-            #"{"type":"response","command":"get_session_stats","success":true,"data":{"contextUsage":{"tokens":11400,"contextWindow":922000,"percent":1}}}"#
-        )
+        // Documented shape, correlated with the post-turn stats request.
+        await feedStatsResponse(process, occurrence: 1, tokens: 11400, window: 922000)
         var sawStats = await waitFor {
             box.snapshot().contains { if case .contextStats = $0 { return true }; return false }
         }
         XCTAssertTrue(sawStats)
-        // A different window mid-session replaces the pair wholesale.
-        process.feedStdout(
-            #"{"type":"response","command":"get_session_stats","success":true,"data":{"contextUsage":{"tokens":11400,"contextWindow":262144,"percent":4}}}"#
-        )
+        // A different window next turn replaces the pair wholesale.
+        let turn2 = UUID()
+        let send2 = Task.detached {
+            await engine.send(EngineRequest(prompt: "two", images: [], settings: settings), turnID: turn2, to: handle)
+        }
+        _ = await waitFor { writtenCount(process, containing: #""type":"prompt""#) >= 2 }
+        feedTurn(process, deltas: ["two"])
+        await send2.value
+        await feedStatsResponse(process, occurrence: 2, tokens: 11400, window: 262144)
         sawStats = await waitFor {
             box.snapshot().compactMap { event -> Bool in
                 if case .contextStats(let used, let limit) = event { return used == 11_400 && limit == 262_144 }
@@ -3022,9 +3230,32 @@ final class PiEngineStateMachineTests: XCTestCase {
 
         // Null fields right after compaction emit nothing…
         let beforeNulls = stats.count
-        process.feedStdout(
-            #"{"type":"response","command":"get_session_stats","success":true,"data":{"contextUsage":{"tokens":null,"contextWindow":262144,"percent":null}}}"#
-        )
+        // Turn 3: null fields right after compaction emit nothing.
+        let turn3 = UUID()
+        let send3 = Task.detached {
+            await engine.send(EngineRequest(prompt: "three", images: [], settings: settings), turnID: turn3, to: handle)
+        }
+        _ = await waitFor { writtenCount(process, containing: #""type":"prompt""#) >= 3 }
+        feedTurn(process, deltas: ["three"])
+        await send3.value
+        await feedStatsResponse(process, occurrence: 3, tokens: nil, window: 262144)
+        // Turn 4: a response without contextUsage emits nothing either.
+        let turn4 = UUID()
+        let send4 = Task.detached {
+            await engine.send(EngineRequest(prompt: "four", images: [], settings: settings), turnID: turn4, to: handle)
+        }
+        _ = await waitFor { writtenCount(process, containing: #""type":"prompt""#) >= 4 }
+        feedTurn(process, deltas: ["four"])
+        await send4.value
+        _ = await waitFor { writtenCount(process, containing: "get_session_stats") >= 4 }
+        let statsLines4 = process.written.filter { $0.contains("get_session_stats") }
+        if let line4 = statsLines4.last,
+           let obj4 = (try? JSONSerialization.jsonObject(with: Data(line4.utf8))) as? [String: Any],
+           let id4 = obj4["id"] as? String {
+            process.feedStdout("{\"id\":\"" + id4 + "\",\"type\":\"response\",\"command\":\"get_session_stats\",\"success\":true,\"data\":{\"sessionId\":\"x\"}}")
+        } else {
+            XCTFail("no fourth stats request id")
+        }
         // …and a response without contextUsage emits nothing either.
         process.feedStdout(
             #"{"type":"response","command":"get_session_stats","success":true,"data":{"sessionId":"x"}}"#
@@ -3036,8 +3267,6 @@ final class PiEngineStateMachineTests: XCTestCase {
         }
         XCTAssertEqual(afterGaps.count, beforeNulls, "null or absent contextUsage must not emit")
 
-        process.feedStdout(#"{"type":"agent_settled"}"#)
-        await send1.value
         await engine.close(handle)
     }
 
@@ -3059,7 +3288,13 @@ final class PiEngineStateMachineTests: XCTestCase {
         await send1.value
 
         // Reset clears context in-process: new_session bytes, no relaunch.
-        await engine.reset(handle)
+        // The reset only completes once pi confirms (cancelled:false).
+        let resetTask = Task { await engine.reset(handle) }
+        _ = await waitForWritten(process, contains: #""type":"new_session""#)
+        let resetID = requestID(process, containing: #""type":"new_session""#)
+        process.feedStdout("{\"id\":\"\(resetID ?? "")\",\"type\":\"response\",\"command\":\"new_session\",\"success\":true,\"data\":{\"cancelled\":false}}")
+        let resetOK = await resetTask.value
+        XCTAssertTrue(resetOK)
         XCTAssertTrue(process.written.joined().contains(#""type":"new_session""#))
         XCTAssertEqual(launcher.count, 1, "reset relaunched the CLI")
         XCTAssertFalse(process.terminated, "reset killed the process")
@@ -3079,6 +3314,640 @@ final class PiEngineStateMachineTests: XCTestCase {
         }
         XCTAssertEqual(completions, ["First", "Second"])
         try? FileManager.default.removeItem(at: URL(fileURLWithPath: settings.answersDirectory))
+        await engine.close(handle)
+    }
+
+    // MARK: RPC lifecycle (termination policy, confirmed abort/reset, timeout)
+
+    private func failures(for turnID: UUID, in box: EventBox) -> [String] {
+        box.snapshot().compactMap { event -> String? in
+            if case .failed(let id, let m) = event, id == turnID { return m }
+            return nil
+        }
+    }
+
+    private func interruptions(for turnID: UUID, in box: EventBox) -> [UUID] {
+        box.snapshot().compactMap { event -> UUID? in
+            if case .interrupted(let id) = event, id == turnID { return id }
+            return nil
+        }
+    }
+
+    /// Answers a clear_queue write with an empty queue, then waits for abort.
+    private func answerClearQueue(_ process: MockProcess, steering: [String] = []) async {
+        _ = await waitForWritten(process, contains: #""type":"clear_queue""#)
+        let clearID = requestID(process, containing: #""type":"clear_queue""#)
+        let steeringJSON = steering.map { "\"" + $0 + "\"" }.joined(separator: ",")
+        process.feedStdout("{\"id\":\"\(clearID ?? "")\",\"type\":\"response\",\"command\":\"clear_queue\",\"success\":true,\"data\":{\"steering\":[\(steeringJSON)],\"followUp\":[]}}")
+    }
+
+    private func answerAbort(_ process: MockProcess, settledAborted: Bool = true) async {
+        _ = await waitForWritten(process, contains: #""type":"abort""#)
+        let abortID = requestID(process, containing: #""type":"abort""#)
+        if settledAborted {
+            process.feedStdout(#"{"type":"agent_settled","aborted":true}"#)
+        }
+        process.feedStdout("{\"id\":\"\(abortID ?? "")\",\"type\":\"response\",\"command\":\"abort\",\"success\":true}")
+    }
+
+    func testPiStopReasonErrorThenSuccessfulRetryCompletes() async throws {
+        let launcher = MockLauncher()
+        let engine = PiEngine(launcher: launcher, fileExists: { _ in true })
+        let box = EventBox()
+        let settings = Self.makeMultiTurnSettings()
+        let handle = try await startSession(engine, settings: settings, box: box)
+        let process = launcher.processes[0]
+        let turn1 = UUID()
+        let send1 = Task.detached {
+            await engine.send(EngineRequest(prompt: "hi", images: [], settings: settings), turnID: turn1, to: handle)
+        }
+        _ = await waitForWritten(process, contains: #""type":"prompt""#)
+        process.feedStdout(#"{"id":"1","type":"response","command":"prompt","success":true}"#)
+        process.feedStdout(#"{"type":"message_end","message":{"role":"assistant","stopReason":"error","errorMessage":"503 overloaded"}}"#)
+        process.feedStdout(#"{"type":"auto_retry_start","attempt":1,"maxAttempts":3,"errorMessage":"503 overloaded"}"#)
+        process.feedStdout(#"{"type":"auto_retry_end","success":true,"attempt":1}"#)
+        process.feedStdout(#"{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"recovered"}}"#)
+        process.feedStdout(#"{"type":"agent_settled","aborted":false}"#)
+        await send1.value
+        let completions = box.snapshot().compactMap { event -> String? in
+            if case .completed(_, let r) = event { return r.text }
+            return nil
+        }
+        XCTAssertEqual(completions, ["recovered"])
+        XCTAssertTrue(failures(for: turn1, in: box).isEmpty)
+        XCTAssertFalse(process.terminated)
+        await engine.close(handle)
+    }
+
+    func testPiStopReasonErrorWithoutRetryFailsAtSettled() async throws {
+        let launcher = MockLauncher()
+        let engine = PiEngine(launcher: launcher, fileExists: { _ in true })
+        let box = EventBox()
+        let settings = Self.makeMultiTurnSettings()
+        let handle = try await startSession(engine, settings: settings, box: box)
+        let process = launcher.processes[0]
+        let turn1 = UUID()
+        let send1 = Task.detached {
+            await engine.send(EngineRequest(prompt: "hi", images: [], settings: settings), turnID: turn1, to: handle)
+        }
+        _ = await waitForWritten(process, contains: #""type":"prompt""#)
+        process.feedStdout(#"{"id":"1","type":"response","command":"prompt","success":true}"#)
+        process.feedStdout(#"{"type":"message_end","message":{"role":"assistant","stopReason":"error","errorMessage":"bad key"}}"#)
+        process.feedStdout(#"{"type":"agent_settled","aborted":false}"#)
+        await send1.value
+        XCTAssertEqual(failures(for: turn1, in: box), ["bad key"])
+        XCTAssertFalse(process.terminated, "assistant error must not kill the process")
+
+        let turn2 = UUID()
+        let send2 = Task.detached {
+            await engine.send(EngineRequest(prompt: "again", images: [], settings: settings), turnID: turn2, to: handle)
+        }
+        _ = await waitFor { writtenCount(process, containing: #""type":"prompt""#) >= 2 }
+        feedTurn(process, deltas: ["recovered"])
+        await send2.value
+        XCTAssertEqual(launcher.count, 1)
+        await engine.close(handle)
+    }
+
+    func testPiRetryCancelledDoesNotMaskInterrupt() async throws {
+        let launcher = MockLauncher()
+        let engine = PiEngine(launcher: launcher, fileExists: { _ in true })
+        let box = EventBox()
+        let settings = Self.makeMultiTurnSettings()
+        let handle = try await startSession(engine, settings: settings, box: box)
+        let process = launcher.processes[0]
+        let turn1 = UUID()
+        let send1 = Task.detached {
+            await engine.send(EngineRequest(prompt: "hi", images: [], settings: settings), turnID: turn1, to: handle)
+        }
+        _ = await waitForWritten(process, contains: #""type":"prompt""#)
+        process.feedStdout(#"{"id":"1","type":"response","command":"prompt","success":true}"#)
+        process.feedStdout(#"{"type":"auto_retry_start","attempt":1,"maxAttempts":3,"errorMessage":"503 overloaded"}"#)
+        let interruptTask = Task { await engine.interrupt(handle) }
+        await answerClearQueue(process)
+        _ = await waitForWritten(process, contains: #""type":"abort""#)
+        process.feedStdout(#"{"type":"auto_retry_end","success":false,"finalError":"Retry cancelled"}"#)
+        await answerAbort(process)
+        await interruptTask.value
+        await send1.value
+        XCTAssertEqual(interruptions(for: turn1, in: box), [turn1])
+        XCTAssertTrue(failures(for: turn1, in: box).isEmpty, "Retry cancelled must not fail the turn: \(failures(for: turn1, in: box))")
+        XCTAssertFalse(process.terminated)
+        await engine.close(handle)
+    }
+
+    func testPiInterruptClearsQueueBeforeAbortAndRestoresText() async throws {
+        let launcher = MockLauncher()
+        let engine = PiEngine(launcher: launcher, fileExists: { _ in true })
+        let box = EventBox()
+        let settings = Self.makeMultiTurnSettings()
+        let handle = try await startSession(engine, settings: settings, box: box)
+        let process = launcher.processes[0]
+        let turn1 = UUID()
+        let send1 = Task.detached {
+            await engine.send(EngineRequest(prompt: "hi", images: [], settings: settings), turnID: turn1, to: handle)
+        }
+        _ = await waitForWritten(process, contains: #""type":"prompt""#)
+        process.feedStdout(#"{"id":"1","type":"response","command":"prompt","success":true}"#)
+        // Steer a follow-up into the live turn.
+        try await engine.queue(EngineRequest(prompt: "fix logs", images: [], settings: settings), to: handle)
+        _ = await waitForWritten(process, contains: "streamingBehavior")
+        let steerID = requestID(process, containing: "streamingBehavior")
+        process.feedStdout("{\"id\":\"\(steerID ?? "")\",\"type\":\"response\",\"command\":\"prompt\",\"success\":true}")
+        process.feedStdout(#"{"type":"queue_update","steering":["fix logs"],"followUp":[]}"#)
+
+        let interruptTask = Task { await engine.interrupt(handle) }
+        try? await Task.sleep(for: .milliseconds(150))
+        XCTAssertTrue(interruptions(for: turn1, in: box).isEmpty, "interrupt must await confirmation")
+        await answerClearQueue(process, steering: ["fix logs"])
+        let restored = await waitFor {
+            box.snapshot().contains { event in
+                if case .queueRestored(let texts) = event { return texts == ["fix logs"] }
+                return false
+            }
+        }
+        XCTAssertTrue(restored, "cleared queue texts must surface as queueRestored")
+        await answerAbort(process)
+        await interruptTask.value
+        await send1.value
+        let joinedWrites = process.written.joined(separator: "\n")
+        if let clearRange = joinedWrites.range(of: "clear_queue"), let abortRange = joinedWrites.range(of: #""type":"abort""#) {
+            XCTAssertTrue(clearRange.lowerBound < abortRange.lowerBound)
+        } else {
+            XCTFail("missing clear/abort writes")
+        }
+        XCTAssertEqual(interruptions(for: turn1, in: box), [turn1])
+        XCTAssertFalse(process.terminated)
+        XCTAssertEqual(launcher.count, 1)
+        await engine.close(handle)
+    }
+
+    func testPiTurnTimeoutAbortsAndFailsWithoutTerminating() async throws {
+        let launcher = MockLauncher()
+        let engine = PiEngine(launcher: launcher, fileExists: { _ in true }, turnTimeoutSeconds: 1, abortGraceSeconds: 2)
+        let box = EventBox()
+        let settings = Self.makeMultiTurnSettings()
+        let handle = try await startSession(engine, settings: settings, box: box)
+        let process = launcher.processes[0]
+        let turn1 = UUID()
+        let send1 = Task.detached {
+            await engine.send(EngineRequest(prompt: "hi", images: [], settings: settings), turnID: turn1, to: handle)
+        }
+        _ = await waitForWritten(process, contains: #""type":"prompt""#)
+        process.feedStdout(#"{"id":"1","type":"response","command":"prompt","success":true}"#)
+        process.feedStdout(#"{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"partial"}}"#)
+        await answerClearQueue(process)
+        await answerAbort(process)
+        await send1.value
+        XCTAssertEqual(failures(for: turn1, in: box), ["Pi did not finish in 10 minutes."])
+        XCTAssertFalse(process.terminated, "confirmed timeout-abort must not terminate")
+
+        let turn2 = UUID()
+        let send2 = Task.detached {
+            await engine.send(EngineRequest(prompt: "again", images: [], settings: settings), turnID: turn2, to: handle)
+        }
+        _ = await waitFor { writtenCount(process, containing: #""type":"prompt""#) >= 2 }
+        feedTurn(process, deltas: ["recovered"])
+        await send2.value
+        await engine.close(handle)
+    }
+
+    func testPiTurnTimeoutTerminatesWhenAbortNeverResponds() async throws {
+        let launcher = MockLauncher()
+        let engine = PiEngine(launcher: launcher, fileExists: { _ in true }, turnTimeoutSeconds: 1, abortGraceSeconds: 2)
+        let box = EventBox()
+        let settings = Self.makeMultiTurnSettings()
+        let handle = try await startSession(engine, settings: settings, box: box)
+        let process = launcher.processes[0]
+        let turn1 = UUID()
+        let send1 = Task.detached {
+            await engine.send(EngineRequest(prompt: "hi", images: [], settings: settings), turnID: turn1, to: handle)
+        }
+        _ = await waitForWritten(process, contains: #""type":"prompt""#)
+        process.feedStdout(#"{"id":"1","type":"response","command":"prompt","success":true}"#)
+        await answerClearQueue(process)
+        _ = await waitForWritten(process, contains: #""type":"abort""#)
+        // Never answer the abort: after grace the handle terminates pi.
+        let terminated = await waitFor { process.terminated }
+        XCTAssertTrue(terminated, "unconfirmed timeout-abort must terminate as last resort")
+        await send1.value
+        XCTAssertEqual(failures(for: turn1, in: box), ["Pi did not finish in 10 minutes."])
+        await engine.close(handle)
+    }
+
+    func testPiTurnTimeoutDuringRetryDelay() async throws {
+        let launcher = MockLauncher()
+        let engine = PiEngine(launcher: launcher, fileExists: { _ in true }, turnTimeoutSeconds: 1, abortGraceSeconds: 2)
+        let box = EventBox()
+        let settings = Self.makeMultiTurnSettings()
+        let handle = try await startSession(engine, settings: settings, box: box)
+        let process = launcher.processes[0]
+        let turn1 = UUID()
+        let send1 = Task.detached {
+            await engine.send(EngineRequest(prompt: "hi", images: [], settings: settings), turnID: turn1, to: handle)
+        }
+        _ = await waitForWritten(process, contains: #""type":"prompt""#)
+        process.feedStdout(#"{"id":"1","type":"response","command":"prompt","success":true}"#)
+        process.feedStdout(#"{"type":"auto_retry_start","attempt":1,"maxAttempts":3,"errorMessage":"503 overloaded"}"#)
+        await answerClearQueue(process)
+        _ = await waitForWritten(process, contains: #""type":"abort""#)
+        process.feedStdout(#"{"type":"auto_retry_end","success":false,"finalError":"Retry cancelled"}"#)
+        await answerAbort(process)
+        await send1.value
+        XCTAssertEqual(failures(for: turn1, in: box), ["Pi did not finish in 10 minutes."])
+        XCTAssertFalse(process.terminated)
+        await engine.close(handle)
+    }
+
+    func testPiUnconfirmedInterruptKeepsProcess() async throws {
+        let launcher = MockLauncher()
+        let engine = PiEngine(launcher: launcher, fileExists: { _ in true }, abortGraceSeconds: 2)
+        let box = EventBox()
+        let settings = Self.makeMultiTurnSettings()
+        let handle = try await startSession(engine, settings: settings, box: box)
+        let process = launcher.processes[0]
+        let turn1 = UUID()
+        let send1 = Task.detached {
+            await engine.send(EngineRequest(prompt: "hi", images: [], settings: settings), turnID: turn1, to: handle)
+        }
+        _ = await waitForWritten(process, contains: #""type":"prompt""#)
+        process.feedStdout(#"{"id":"1","type":"response","command":"prompt","success":true}"#)
+        let interruptTask = Task { await engine.interrupt(handle) }
+        await answerClearQueue(process)
+        _ = await waitForWritten(process, contains: #""type":"abort""#)
+        await interruptTask.value
+        await send1.value
+        XCTAssertEqual(interruptions(for: turn1, in: box), [turn1])
+        XCTAssertFalse(process.terminated, "unconfirmed interrupt must keep the process")
+        await engine.close(handle)
+    }
+
+    func testPiResetCancelledKeepsContext() async throws {
+        let launcher = MockLauncher()
+        let engine = PiEngine(launcher: launcher, fileExists: { _ in true })
+        let box = EventBox()
+        let settings = Self.makeMultiTurnSettings()
+        let handle = try await startSession(engine, settings: settings, box: box)
+        let process = launcher.processes[0]
+        let turn1 = UUID()
+        let send1 = Task.detached {
+            await engine.send(EngineRequest(prompt: "one", images: [], settings: settings), turnID: turn1, to: handle)
+        }
+        _ = await waitForWritten(process, contains: #""type":"prompt""#)
+        feedTurn(process, deltas: ["First"])
+        await send1.value
+
+        let resetTask = Task { await engine.reset(handle) }
+        _ = await waitForWritten(process, contains: #""type":"new_session""#)
+        let resetID = requestID(process, containing: #""type":"new_session""#)
+        process.feedStdout("{\"id\":\"\(resetID ?? "")\",\"type\":\"response\",\"command\":\"new_session\",\"success\":true,\"data\":{\"cancelled\":true}}")
+        let ok = await resetTask.value
+        XCTAssertFalse(ok, "vetoed reset must report failure")
+        XCTAssertFalse(process.terminated)
+        XCTAssertEqual(launcher.count, 1)
+
+        let turn2 = UUID()
+        let send2 = Task.detached {
+            await engine.send(EngineRequest(prompt: "two", images: [], settings: settings), turnID: turn2, to: handle)
+        }
+        _ = await waitFor { writtenCount(process, containing: #""type":"prompt""#) >= 2 }
+        feedTurn(process, deltas: ["Second"])
+        await send2.value
+        await engine.close(handle)
+    }
+
+    func testPiResetFailureAndTimeoutReturnFalse() async throws {
+        let launcher = MockLauncher()
+        let engine = PiEngine(launcher: launcher, fileExists: { _ in true }, resetTimeoutSeconds: 1)
+        let box = EventBox()
+        let settings = Self.makeMultiTurnSettings()
+        let handle = try await startSession(engine, settings: settings, box: box)
+        let process = launcher.processes[0]
+
+        let resetTask = Task { await engine.reset(handle) }
+        _ = await waitForWritten(process, contains: #""type":"new_session""#)
+        let resetID = requestID(process, containing: #""type":"new_session""#)
+        process.feedStdout("{\"id\":\"\(resetID ?? "")\",\"type\":\"response\",\"command\":\"new_session\",\"success\":false,\"error\":\"boom\"}")
+        let resetOK = await resetTask.value
+        XCTAssertFalse(resetOK)
+        XCTAssertEqual(launcher.count, 1)
+        XCTAssertFalse(process.terminated)
+
+        // Timeout: no response at all -> false, no relaunch, no terminate.
+        let resetTask2 = Task { await engine.reset(handle) }
+        _ = await waitForWritten(process, contains: #""type":"new_session""#)
+        let resetOK2 = await resetTask2.value
+        XCTAssertFalse(resetOK2)
+        XCTAssertFalse(process.terminated)
+        await engine.close(handle)
+    }
+
+    func testPiResetWhileRunningSendsNewSessionOnly() async throws {
+        let launcher = MockLauncher()
+        let engine = PiEngine(launcher: launcher, fileExists: { _ in true })
+        let box = EventBox()
+        let settings = Self.makeMultiTurnSettings()
+        let handle = try await startSession(engine, settings: settings, box: box)
+        let process = launcher.processes[0]
+        let turn1 = UUID()
+        let send1 = Task.detached {
+            await engine.send(EngineRequest(prompt: "hi", images: [], settings: settings), turnID: turn1, to: handle)
+        }
+        _ = await waitForWritten(process, contains: #""type":"prompt""#)
+        process.feedStdout(#"{"id":"1","type":"response","command":"prompt","success":true}"#)
+
+        let resetTask = Task { await engine.reset(handle) }
+        _ = await waitForWritten(process, contains: #""type":"new_session""#)
+        let writes = process.written.joined(separator: "\n")
+        XCTAssertFalse(writes.contains("clear_queue"), "reset must not pre-abort with clear_queue")
+        XCTAssertFalse(writes.contains(#""type":"abort""#), "reset must not pre-abort")
+        process.feedStdout(#"{"type":"agent_settled","aborted":true}"#)
+        let resetID = requestID(process, containing: #""type":"new_session""#)
+        process.feedStdout("{\"id\":\"\(resetID ?? "")\",\"type\":\"response\",\"command\":\"new_session\",\"success\":true,\"data\":{\"cancelled\":false}}")
+        let resetOK3 = await resetTask.value
+        XCTAssertTrue(resetOK3)
+        await send1.value
+        XCTAssertEqual(interruptions(for: turn1, in: box), [turn1])
+        await engine.close(handle)
+    }
+
+    func testPiTimeoutSettleRaceEmitsExactlyOneTerminalEvent() async throws {
+        let launcher = MockLauncher()
+        let engine = PiEngine(launcher: launcher, fileExists: { _ in true }, turnTimeoutSeconds: 1, abortGraceSeconds: 2)
+        let box = EventBox()
+        let settings = Self.makeMultiTurnSettings()
+        let handle = try await startSession(engine, settings: settings, box: box)
+        let process = launcher.processes[0]
+        let turn1 = UUID()
+        let send1 = Task.detached {
+            await engine.send(EngineRequest(prompt: "hi", images: [], settings: settings), turnID: turn1, to: handle)
+        }
+        _ = await waitForWritten(process, contains: #""type":"prompt""#)
+        process.feedStdout(#"{"id":"1","type":"response","command":"prompt","success":true}"#)
+        process.feedStdout(#"{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"almost"}}"#)
+        try? await Task.sleep(for: .milliseconds(1050))
+        process.feedStdout(#"{"type":"agent_settled","aborted":false}"#)
+        await answerClearQueue(process)
+        await answerAbort(process, settledAborted: false)
+        await send1.value
+        let terminals = box.snapshot().filter { event in
+            switch event {
+            case .completed(let id, _), .failed(let id, _), .interrupted(let id):
+                return id == turn1
+            default:
+                return false
+            }
+        }
+        XCTAssertEqual(terminals.count, 1, "exactly one terminal event expected: \(terminals)")
+        await engine.close(handle)
+    }
+
+    func testStaleProcessExitDoesNotFailReplacementTurn() async throws {
+        let launcher = MockLauncher()
+        let engine = PiEngine(launcher: launcher, fileExists: { _ in true })
+        let box = EventBox()
+        let settings = Self.makeMultiTurnSettings()
+        let handle = try await startSession(engine, settings: settings, box: box)
+        let p1 = launcher.processes[0]
+        p1.holdReaderEOF = true
+
+        let turn1 = UUID()
+        let send1 = Task.detached {
+            await engine.send(EngineRequest(prompt: "one", images: [], settings: settings), turnID: turn1, to: handle)
+        }
+        _ = await waitForWritten(p1, contains: #""type":"prompt""#)
+        feedTurn(p1, deltas: ["first"])
+        await send1.value
+        p1.setExit(1)
+        let readersClosed = await waitFor { p1.readersAreClosed }
+        XCTAssertTrue(readersClosed)
+
+        // Replacement turn relaunches on a fresh process.
+        let turn2 = UUID()
+        let send2 = Task.detached {
+            await engine.send(EngineRequest(prompt: "two", images: [], settings: settings), turnID: turn2, to: handle)
+        }
+        _ = await waitFor { launcher.count >= 2 }
+        let p2 = launcher.processes[1]
+        _ = await waitForWritten(p2, contains: #""type":"prompt""#)
+        p2.feedStdout(#"{"id":"1","type":"response","command":"prompt","success":true}"#)
+        p2.feedStdout(#"{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"second"}}"#)
+
+        // Release the old death-watch; its exit must be ignored.
+        p1.closeStdout()
+        p1.closeStderr()
+        try? await Task.sleep(for: .milliseconds(750))
+        XCTAssertTrue(failures(for: turn2, in: box).isEmpty, "stale exit must not fail the replacement turn")
+        let endedEarly = box.snapshot().contains { event in
+            if case .sessionEnded = event { return true }
+            return false
+        }
+        XCTAssertFalse(endedEarly, "stale exit must not emit sessionEnded")
+
+        p2.feedStdout(#"{"type":"agent_settled","aborted":false}"#)
+        await send2.value
+        let completions = box.snapshot().compactMap { event -> String? in
+            if case .completed(let id, let r) = event, id == turn2 { return r.text }
+            return nil
+        }
+        XCTAssertEqual(completions, ["second"])
+        await engine.close(handle)
+    }
+
+    func testPiGetStateNoModelFailsResume() async throws {
+        let launcher = MockLauncher()
+        let engine = PiEngine(launcher: launcher, fileExists: { _ in true })
+        let box = EventBox()
+        let settings = Self.makeMultiTurnSettings()
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let saved = SessionSummary(
+            engine: .pi, reference: "/sessions/saved.jsonl", title: "Saved",
+            firstPrompt: "earlier", lastActivity: Date(),
+            workingDirectory: dir.path, messageCount: 4, isAvailable: true
+        )
+        let resuming = Task.detached {
+            try await engine.resume(saved, settings: settings, onEvent: box.recorder())
+        }
+        await waitForProcesses(launcher, count: 1)
+        let process = launcher.processes[0]
+        _ = await waitForWritten(process, contains: "get_state")
+        let stateID = try XCTUnwrap(requestID(process, containing: "get_state"))
+        let line = "{\"id\":\"" + stateID + "\",\"type\":\"response\",\"command\":\"get_state\",\"success\":true,\"data\":{\"sessionId\":\"s1\"}}"
+        process.feedStdout(line)
+        do {
+            _ = try await resuming.value
+            XCTFail("resume without a model must throw")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("without a model"), "unexpected error: \(error)")
+        }
+        XCTAssertTrue(process.terminated)
+    }
+
+    func testPiWriteLineThrowsAfterClose() async throws {
+        let launcher = MockLauncher()
+        let engine = PiEngine(launcher: launcher, fileExists: { _ in true })
+        let box = EventBox()
+        let settings = Self.makeMultiTurnSettings()
+        let handle = try await startSession(engine, settings: settings, box: box)
+        await engine.close(handle)
+        var threw = false
+        do { try await handle.writeLine("{}") } catch { threw = true }
+        XCTAssertTrue(threw, "writeLine on a closed session must throw")
+    }
+
+    func testPiQueueWithoutLiveTurnThrows() async throws {
+        let launcher = MockLauncher()
+        let engine = PiEngine(launcher: launcher, fileExists: { _ in true })
+        let box = EventBox()
+        let settings = Self.makeMultiTurnSettings()
+        let handle = try await startSession(engine, settings: settings, box: box)
+        let process = launcher.processes[0]
+        do {
+            try await engine.queue(EngineRequest(prompt: "x", images: [], settings: settings), to: handle)
+            XCTFail("queue with no live turn must throw")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("turn has ended"), "unexpected error: \(error)")
+        }
+        XCTAssertEqual(writtenCount(process, containing: "streamingBehavior"), 0)
+        await engine.close(handle)
+    }
+
+    func testPiSteerRejectedSurfacesEvent() async throws {
+        let launcher = MockLauncher()
+        let engine = PiEngine(launcher: launcher, fileExists: { _ in true })
+        let box = EventBox()
+        let settings = Self.makeMultiTurnSettings()
+        let handle = try await startSession(engine, settings: settings, box: box)
+        let process = launcher.processes[0]
+        let turn1 = UUID()
+        let send1 = Task.detached {
+            await engine.send(EngineRequest(prompt: "hi", images: [], settings: settings), turnID: turn1, to: handle)
+        }
+        _ = await waitForWritten(process, contains: "prompt")
+        process.feedStdout(#"{"id":"1","type":"response","command":"prompt","success":true}"#)
+        try await engine.queue(EngineRequest(prompt: "fix logs", images: [], settings: settings), to: handle)
+        _ = await waitForWritten(process, contains: "streamingBehavior")
+        let steerID = try XCTUnwrap(requestID(process, containing: "streamingBehavior"))
+        let rejection = "{\"id\":\"" + steerID + "\",\"type\":\"response\",\"command\":\"prompt\",\"success\":false,\"error\":\"nope\"}"
+        process.feedStdout(rejection)
+        let rejected = await waitFor {
+            box.snapshot().contains { event in
+                if case .steerRejected(let text, let error) = event { return text == "fix logs" && error == "nope" }
+                return false
+            }
+        }
+        XCTAssertTrue(rejected, "steer rejection must surface as steerRejected")
+        XCTAssertTrue(failures(for: turn1, in: box).isEmpty)
+        process.feedStdout(#"{"type":"agent_settled","aborted":false}"#)
+        await send1.value
+        XCTAssertFalse(process.terminated)
+        await engine.close(handle)
+    }
+
+    func testPiCompactionSurfacesWithoutEndingTurn() async throws {
+        let launcher = MockLauncher()
+        let engine = PiEngine(launcher: launcher, fileExists: { _ in true })
+        let box = EventBox()
+        let settings = Self.makeMultiTurnSettings()
+        let handle = try await startSession(engine, settings: settings, box: box)
+        let process = launcher.processes[0]
+        let turn1 = UUID()
+        let send1 = Task.detached {
+            await engine.send(EngineRequest(prompt: "hi", images: [], settings: settings), turnID: turn1, to: handle)
+        }
+        _ = await waitForWritten(process, contains: "prompt")
+        process.feedStdout(#"{"id":"1","type":"response","command":"prompt","success":true}"#)
+        process.feedStdout(#"{"type":"compaction_start","reason":"threshold"}"#)
+        process.feedStdout(#"{"type":"compaction_end","result":{"tokensBefore":150000,"estimatedTokensAfter":32000},"aborted":false,"willRetry":false}"#)
+        try? await Task.sleep(for: .milliseconds(150))
+        let terminals = box.snapshot().filter { event in
+            switch event {
+            case .completed(let id, _), .failed(let id, _), .interrupted(let id): return id == turn1
+            default: return false
+            }
+        }
+        XCTAssertTrue(terminals.isEmpty, "compaction must not end the turn: \(terminals)")
+        let logs = box.snapshot().compactMap { event -> String? in
+            if case .log(_, let text) = event { return text }
+            return nil
+        }
+        XCTAssertTrue(logs.contains { $0.contains("150000") && $0.contains("32000") }, "compaction token counts must be logged: \(logs)")
+        process.feedStdout(#"{"type":"agent_settled","aborted":false}"#)
+        await send1.value
+        XCTAssertEqual(failures(for: turn1, in: box), [])
+        await engine.close(handle)
+    }
+
+    func testPiUncorrelatedPromptAckIgnored() async throws {
+        let launcher = MockLauncher()
+        let engine = PiEngine(launcher: launcher, fileExists: { _ in true })
+        let box = EventBox()
+        let settings = Self.makeMultiTurnSettings()
+        let handle = try await startSession(engine, settings: settings, box: box)
+        let process = launcher.processes[0]
+        let turn1 = UUID()
+        let send1 = Task.detached {
+            await engine.send(EngineRequest(prompt: "hi", images: [], settings: settings), turnID: turn1, to: handle)
+        }
+        _ = await waitForWritten(process, contains: "prompt")
+        process.feedStdout(#"{"id":"999","type":"response","command":"prompt","success":true,"data":{"disposition":"handled"}}"#)
+        try? await Task.sleep(for: .milliseconds(150))
+        let completionsBefore = box.snapshot().compactMap { event -> String? in
+            if case .completed(let id, _) = event, id == turn1 { return "done" }
+            return nil
+        }
+        XCTAssertTrue(completionsBefore.isEmpty, "uncorrelated handled ack must not complete the turn")
+        feedTurn(process, deltas: ["real"])
+        await send1.value
+        let completions = box.snapshot().compactMap { event -> String? in
+            if case .completed(let id, let r) = event, id == turn1 { return r.text }
+            return nil
+        }
+        XCTAssertEqual(completions, ["real"])
+        await engine.close(handle)
+    }
+
+    func testPiConcurrentSendFailsFast() async throws {
+        let launcher = MockLauncher()
+        let engine = PiEngine(launcher: launcher, fileExists: { _ in true })
+        let box = EventBox()
+        let settings = Self.makeMultiTurnSettings()
+        let handle = try await startSession(engine, settings: settings, box: box)
+        let process = launcher.processes[0]
+        let turn1 = UUID()
+        let send1 = Task.detached {
+            await engine.send(EngineRequest(prompt: "one", images: [], settings: settings), turnID: turn1, to: handle)
+        }
+        _ = await waitForWritten(process, contains: "prompt")
+        let turn2 = UUID()
+        await engine.send(EngineRequest(prompt: "two", images: [], settings: settings), turnID: turn2, to: handle)
+        XCTAssertTrue(failures(for: turn2, in: box).contains { $0.contains("already running") })
+        XCTAssertEqual(writtenCount(process, containing: "prompt"), 1)
+        feedTurn(process, deltas: ["first"])
+        await send1.value
+        await engine.close(handle)
+    }
+
+    func testGrandchildHoldingPipesStillClassifiesExit() async throws {
+        let launcher = MockLauncher()
+        let engine = PiEngine(launcher: launcher, fileExists: { _ in true })
+        let box = EventBox()
+        let settings = Self.makeMultiTurnSettings()
+        let handle = try await startSession(engine, settings: settings, box: box)
+        let process = launcher.processes[0]
+        process.holdReaderEOF = true
+        let turn1 = UUID()
+        let send1 = Task.detached {
+            await engine.send(EngineRequest(prompt: "hi", images: [], settings: settings), turnID: turn1, to: handle)
+        }
+        _ = await waitForWritten(process, contains: "prompt")
+        process.setExit(15)
+        let failed = await waitFor({ box.snapshot().contains { if case .failed(let id, _) = $0 { return id == turn1 }; return false } }, timeoutSeconds: 5)
+        XCTAssertTrue(failed, "exit must classify the turn despite held pipes (bounded reader join)")
+        XCTAssertEqual(failures(for: turn1, in: box), ["Cancelled."])
+        await send1.value
         await engine.close(handle)
     }
 }
@@ -3447,8 +4316,11 @@ final class EngineResumeTests: XCTestCase {
         let process = launcher.processes[0]
         _ = await waitForWritten(process, contains: "get_state")
         let stateID = try XCTUnwrap(requestID(process, containing: "get_state"))
-        process.feedStdout(#"{"id":"\#(stateID)","type":"response","command":"get_state","success":true,"data":{"model":{"id":"claude-x","provider":"anthropic"}}}"#)
+        process.feedStdout(#"{"id":"\#(stateID)","type":"response","command":"get_state","success":true,"data":{"sessionId":"sess-9","model":{"id":"claude-x","provider":"anthropic"}}}"#)
         let handle = try await resuming.value
+        let resumedState = await handle.state
+        let resumedSessionID = await resumedState?.sessionID
+        XCTAssertEqual(resumedSessionID, "sess-9")
 
         let launch = launcher.launches[0]
         XCTAssertEqual(Array(launch.arguments.prefix(4)), ["--mode", "rpc", "--session", saved.reference])
@@ -3464,7 +4336,7 @@ final class EngineResumeTests: XCTestCase {
         process.feedStdout(#"{"type":"agent_settled"}"#)
         await send.value
 
-        XCTAssertEqual(completedModels(box), ["claude-x"])
+        XCTAssertEqual(completedModels(box), ["anthropic/claude-x"])
         await engine.close(handle)
     }
 
@@ -3634,6 +4506,33 @@ extension AskSessionTests {
 
         session.present()
         XCTAssertFalse(session.hasUnseenResult)
+    }
+
+    func testCompletedPillHeldByKeyboardAndVoiceOverFocus() async {
+        let launcher = MockLauncher()
+        let session = makeSession(launcher: launcher)
+        session.completedPillLifetimeOverride = 0.3
+        session.isExpanded = true
+        session.prompt = "first"
+        session.submit()
+        session.isExpanded = false
+        _ = await waitFor { launcher.count >= 1 }
+        let process = launcher.processes[0]
+        feedDroidInit(process)
+        _ = await waitForWritten(process, contains: "add_user_message")
+        feedDroidTurn(process, delta: "done")
+        let unseen = await waitForSession { session.hasUnseenResult }
+        XCTAssertTrue(unseen)
+        session.setPillKeyboardFocused(true)
+        try? await Task.sleep(for: .milliseconds(600))
+        XCTAssertTrue(session.showsCompactPill, "keyboard focus must hold the Done pill")
+        session.setPillVoiceOverFocused(true)
+        session.setPillKeyboardFocused(false)
+        try? await Task.sleep(for: .milliseconds(600))
+        XCTAssertTrue(session.showsCompactPill, "VoiceOver focus must keep holding after keyboard focus clears")
+        session.setPillVoiceOverFocused(false)
+        let hid = await waitForSession { !session.showsCompactPill }
+        XCTAssertTrue(hid, "Done pill never auto-hid after holds released")
     }
 
     func testResetHotkeyRestoresDefault() {

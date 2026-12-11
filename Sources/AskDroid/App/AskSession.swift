@@ -96,6 +96,13 @@ final class AskSession: ObservableObject {
     }
 
     @Published var settings: AppSettings
+    /// Last persisted snapshot; settings are live-bound in memory and
+    /// persisted on exit (Save/Back/Esc/X/present/Quit/terminate).
+    private var persistedSettings: AppSettings
+    private var lastPostedHotkeyKeyCode: UInt32?
+    private var lastPostedHotkeyModifiers: UInt32?
+    /// Suite SettingsStore reads/writes through (test seam).
+    let settingsSuite: UserDefaults
     @Published var isExpanded = false
     @Published var isSettingsOpen = false
     @Published var prompt = ""
@@ -177,6 +184,8 @@ final class AskSession: ObservableObject {
     var completedPillLifetimeOverride: TimeInterval?
     private var pillHideTask: Task<Void, Never>?
     private var isPillHovered = false
+    private var isPillKeyboardFocused = false
+    private var isPillVoiceOverFocused = false
 
     let droidEngine: DroidEngine
     let piEngine: PiEngine
@@ -190,6 +199,7 @@ final class AskSession: ObservableObject {
 
     private var runTask: Task<Void, Never>?
     private var interruptTask: Task<Void, Never>?
+    private var resetTask: Task<Void, Never>?
     private var ticker: Task<Void, Never>?
     private var copiedResetTask: Task<Void, Never>?
     private var idleTimer: Task<Void, Never>?
@@ -215,9 +225,14 @@ final class AskSession: ObservableObject {
     init(
         settings: AppSettings = SettingsStore.load(),
         droidEngine: DroidEngine = DroidEngine(),
-        piEngine: PiEngine = PiEngine()
+        piEngine: PiEngine = PiEngine(),
+        settingsSuite: UserDefaults = .standard
     ) {
         self.settings = settings
+        self.persistedSettings = settings
+        self.lastPostedHotkeyKeyCode = settings.hotkeyKeyCode
+        self.lastPostedHotkeyModifiers = settings.hotkeyModifiers
+        self.settingsSuite = settingsSuite
         self.droidEngine = droidEngine
         self.piEngine = piEngine
     }
@@ -271,11 +286,16 @@ final class AskSession: ObservableObject {
         }
     }
 
-    /// Hovering holds a "Done" pill in place; leaving restarts a short
-    /// countdown.
-    func setPillHovered(_ hovering: Bool) {
-        isPillHovered = hovering
-        if hovering {
+    /// Hovering (or keyboard/VoiceOver-focusing) the pill holds a "Done"
+    /// pill in place; releasing the last hold restarts a short countdown.
+    /// Three independent holds: clearing one must not reschedule while
+    /// another still holds.
+    func setPillHovered(_ hovering: Bool) { isPillHovered = hovering; updatePillHold() }
+    func setPillKeyboardFocused(_ focused: Bool) { isPillKeyboardFocused = focused; updatePillHold() }
+    func setPillVoiceOverFocused(_ focused: Bool) { isPillVoiceOverFocused = focused; updatePillHold() }
+
+    private func updatePillHold() {
+        if isPillHovered || isPillKeyboardFocused || isPillVoiceOverFocused {
             pillHideTask?.cancel()
         } else if phase == .completed, hasUnseenResult {
             schedulePillHide(after: completedPillLifetimeOverride ?? Self.completedPillHoverGrace)
@@ -286,7 +306,9 @@ final class AskSession: ObservableObject {
         pillHideTask?.cancel()
         pillHideTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(delay))
-            guard !Task.isCancelled, let self, !self.isPillHovered, self.phase == .completed else { return }
+            guard !Task.isCancelled, let self,
+                  !self.isPillHovered, !self.isPillKeyboardFocused, !self.isPillVoiceOverFocused,
+                  self.phase == .completed else { return }
             self.hasUnseenResult = false
         }
     }
@@ -300,6 +322,7 @@ final class AskSession: ObservableObject {
     }
 
     func present() {
+        if isSettingsOpen { saveSettings() }
         isExpanded = true
         isSettingsOpen = false
         hasUnseenResult = false
@@ -438,6 +461,11 @@ final class AskSession: ObservableObject {
             // user stopped, never on this new one.
             if let interruptTask {
                 await interruptTask.value
+            }
+            // Drain a pending reset too, so this turn cannot overtake an
+            // in-flight new_session and land in the old context.
+            if let resetTask {
+                await resetTask.value
             }
             guard let handle = await self.ensureSession(client) else { return }
             await client.send(request, turnID: turnID, to: handle)
@@ -583,26 +611,56 @@ final class AskSession: ObservableObject {
     func startNewConversation() {
         let client = self.engine
         let handle = activeHandle
-        retainedSessionID = nil
         if resumedSession != nil {
             // A resumed handle relaunches into the same saved session (its
             // launch arguments or handshake name it), so reset can't give a
             // clean slate. Retire it; the next turn begins fresh.
+            retainedSessionID = nil
             activeHandle = nil
             Task { [client] in
                 if let handle {
                     await client.close(handle)
                 }
             }
+            transcript = []
+            clearConversationUI()
         } else {
-            Task { [client] in
+            // Deferred clear: engines can refuse a reset (pi extension veto,
+            // droid relaunch failure) — only a confirmed reset clears the
+            // transcript/UI, otherwise the previous conversation is intact.
+            // Only the turns that existed when the reset was requested are
+            // dropped: a question submitted while the reset is pending is
+            // queued behind it (runTask awaits resetTask) and belongs to
+            // the new conversation.
+            let priorTurnIDs = Set(transcript.map(\.id))
+            resetTask = Task { [client, weak self] in
+                guard let self else { return }
                 if let handle {
-                    await client.reset(handle)
+                    let ok = await client.reset(handle)
+                    if ok {
+                        completeReset(dropping: priorTurnIDs)
+                    } else {
+                        notice = "Couldn't start a new conversation — the previous one is still active."
+                    }
+                } else {
+                    completeReset(dropping: priorTurnIDs)
                 }
             }
         }
-        transcript = []
-        clearConversationUI()
+    }
+
+    /// Applies a confirmed reset. Without a turn submitted since the reset
+    /// began, the whole UI clears, as before. With one, only the old turns
+    /// go: the new turn's UI state must survive.
+    private func completeReset(dropping priorTurnIDs: Set<UUID>) {
+        retainedSessionID = nil
+        guard transcript.contains(where: { !priorTurnIDs.contains($0.id) }) else {
+            transcript = []
+            clearConversationUI()
+            return
+        }
+        transcript.removeAll { priorTurnIDs.contains($0.id) }
+        conversationArchiveBase = nil
     }
 
     // MARK: Session history
@@ -875,28 +933,57 @@ final class AskSession: ObservableObject {
         NSWorkspace.shared.activateFileViewerSelecting([archiveURL])
     }
 
-    func saveSettings() {
-        SettingsStore.save(settings)
-        let applied = LaunchAtLogin.setEnabled(settings.launchAtLogin)
-        if !applied {
-            settings.launchAtLogin = LaunchAtLogin.isEnabled
-            SettingsStore.save(settings)
+    /// Persistence only: disk + launch-at-login. No hotkey post (safe at
+    /// termination). No-ops when nothing changed since the last persist.
+    func persistSettings() {
+        guard settings != persistedSettings else { return }
+        SettingsStore.save(settings, to: settingsSuite)
+        // Re-registering launch-at-login on every save (Esc/X dismiss etc.)
+        // re-fires SMAppService errors like "Operation not permitted" on
+        // routine closes; only touch it when the state actually differs.
+        if LaunchAtLogin.isEnabled != settings.launchAtLogin {
+            let applied = LaunchAtLogin.setEnabled(settings.launchAtLogin)
+            if !applied {
+                settings.launchAtLogin = LaunchAtLogin.isEnabled
+                SettingsStore.save(settings, to: settingsSuite)
+            }
         }
-        NotificationCenter.default.post(name: .askDroidHotkeyChanged, object: settings)
+        persistedSettings = settings
+    }
+
+    func saveSettings() {
+        persistSettings()
+        applyHotkey()
     }
 
     /// Re-registers the hotkey as soon as it's recorded, so a conflict shows
-    /// next to the recorder instead of after Save.
+    /// next to the recorder instead of after Save. Posts only when the chord
+    /// differs from the last one posted — kills unconditional churn on
+    /// routine closes and the duplicate post when Save follows a live edit.
     func applyHotkey() {
+        guard settings.hotkeyKeyCode != lastPostedHotkeyKeyCode
+            || settings.hotkeyModifiers != lastPostedHotkeyModifiers else { return }
+        lastPostedHotkeyKeyCode = settings.hotkeyKeyCode
+        lastPostedHotkeyModifiers = settings.hotkeyModifiers
         NotificationCenter.default.post(name: .askDroidHotkeyChanged, object: settings)
     }
 
+    /// Registration failed (conflict) in AppDelegate: allow one retry on next save.
+    func invalidateAppliedHotkey() {
+        lastPostedHotkeyKeyCode = nil
+        lastPostedHotkeyModifiers = nil
+    }
+
     func resetHotkey() {
-        settings.hotkeyKeyCode = AppSettings.defaultHotkeyKeyCode
-        settings.hotkeyModifiers = AppSettings.defaultHotkeyModifiers
+        var copy = settings
+        copy.hotkeyKeyCode = AppSettings.defaultHotkeyKeyCode
+        copy.hotkeyModifiers = AppSettings.defaultHotkeyModifiers
+        settings = copy
+        applyHotkey()
     }
 
     func quit() {
+        if isSettingsOpen { saveSettings() }
         NSApp.terminate(nil)
     }
 
@@ -943,12 +1030,25 @@ final class AskSession: ObservableObject {
             } else {
                 pending.removeAll { $0.mode == .steering }
             }
+        case .queueRestored(let texts):
+            // Pi cleared its queue during an abort and returned the texts:
+            // put them back in the composer (never auto-submit).
+            let joined = texts.joined(separator: "\n")
+            prompt = prompt.isEmpty ? joined : prompt + "\n" + joined
+            NotificationCenter.default.post(name: .askDroidResetComposer, object: nil)
         case .steerAccepted:
             // The engine confirmed injection into the live turn: the chip's
             // job is done. First-in is first delivered (Pi drains FIFO).
             if let index = pending.firstIndex(where: { $0.mode == .steering }) {
                 pending.remove(at: index)
             }
+        case .steerRejected(let text, let error):
+            if let index = pending.firstIndex(where: { $0.text == text && $0.mode == .steering }) {
+                pending.remove(at: index)
+                prompt = prompt.isEmpty ? text : prompt + "\n" + text
+                NotificationCenter.default.post(name: .askDroidResetComposer, object: nil)
+            }
+            notice = error
         case .sessionTitle(let title):
             // Droid names sessions itself; its title wins over any local
             // derivation for the header and the archive filename.
@@ -995,6 +1095,15 @@ final class AskSession: ObservableObject {
     }
 
     private func completeTurn(_ turnID: UUID, _ result: EngineResult) {
+        // A superseded turn completing late must not touch the live turn's
+        // phase/ticker/queue; record its archive only.
+        guard turnID == currentRunID else {
+            if let url = result.archiveURL {
+                AskLog.line("late completion from turn \(turnID.uuidString.prefix(8)); archived \(url.lastPathComponent)")
+                notifyLateArchive(url)
+            }
+            return
+        }
         guard var turn = turnByID(turnID), turn.status == .running else {
             if let url = result.archiveURL {
                 AskLog.line("late completion from turn \(turnID.uuidString.prefix(8)); archived \(url.lastPathComponent)")
@@ -1035,11 +1144,11 @@ final class AskSession: ObservableObject {
 
     private func failTurn(_ turnID: UUID, _ message: String) {
         guard var turn = turnByID(turnID), turn.status == .running else { return }
-        ticker?.cancel()
         turn.status = .failed
         turn.errorMessage = message
         replaceTurn(turn)
         if turnID == currentRunID {
+            ticker?.cancel()
             errorMessage = message
             activity = "Failed"
             phase = .failed
@@ -1052,10 +1161,10 @@ final class AskSession: ObservableObject {
 
     private func settleInterrupted(_ turnID: UUID) {
         guard var turn = turnByID(turnID), turn.status == .running else { return }
-        ticker?.cancel()
         turn.status = .interrupted
         replaceTurn(turn)
         if turnID == currentRunID, phase == .running {
+            ticker?.cancel()
             activity = "Interrupted"
             phase = .interrupted
             settlePendingQueue()
@@ -1243,7 +1352,8 @@ final class AskSession: ObservableObject {
         ticker = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(250))
-                guard let self, let started = self.runStartedAt else { continue }
+                guard let self else { break }
+                guard let started = self.runStartedAt else { continue }
                 self.elapsed = Date().timeIntervalSince(started)
             }
         }

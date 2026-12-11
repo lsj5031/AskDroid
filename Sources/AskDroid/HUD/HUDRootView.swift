@@ -95,6 +95,7 @@ struct CompactPill: View {
     @ObservedObject var session: AskSession
     @Environment(\.notchMetrics) private var metrics
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @AccessibilityFocusState private var pillVoiceOverFocused: Bool
 
     var body: some View {
         Button(action: session.present) {
@@ -105,6 +106,11 @@ struct CompactPill: View {
             }
         }
         .buttonStyle(.plain)
+        // onFocusChange reports the button's own focus; an @Environment
+        // isFocused read here would describe the pill's ancestors, not it.
+        .focusable(onFocusChange: { session.setPillKeyboardFocused($0) })
+        .accessibilityFocused($pillVoiceOverFocused)
+        .onChange(of: pillVoiceOverFocused) { _, new in session.setPillVoiceOverFocused(new) }
         .onHover { session.setPillHovered($0) }
         .accessibilityLabel(session.phase == .failed ? "AskDroid failed" : session.compactTitle)
         .accessibilityHint("Click to open AskDroid")
@@ -726,7 +732,7 @@ struct ExpandedHUD: View {
     }
 
     private func followAnswer(_ proxy: ScrollViewProxy) {
-        withAnimation(.easeOut(duration: 0.18)) {
+        withAnimation(NotchMotion.scroll(reduceMotion: reduceMotion)) {
             proxy.scrollTo(AnswerScrollAnchor.bottom, anchor: .bottom)
         }
     }
@@ -734,7 +740,7 @@ struct ExpandedHUD: View {
     /// Leads with the newest turn's question: history folds above it, the
     /// answer reads below it.
     private func scrollToQuestion(_ proxy: ScrollViewProxy) {
-        withAnimation(.easeOut(duration: 0.18)) {
+        withAnimation(NotchMotion.scroll(reduceMotion: reduceMotion)) {
             proxy.scrollTo(AnswerScrollAnchor.question, anchor: .top)
         }
     }

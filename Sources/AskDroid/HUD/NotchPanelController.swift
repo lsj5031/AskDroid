@@ -18,6 +18,34 @@ final class NotchPanelController {
     private var wasExpanded = false
     private var spaceObservers: [NSObjectProtocol] = []
 
+    /// Bare Esc dismisses; modifier chords (a configured Esc hotkey) and
+    /// Esc while editing a Settings field (native cancel/resign) pass through.
+    nonisolated static func shouldDismissOnEscape(
+        keyCode: UInt16,
+        flags: NSEvent.ModifierFlags,
+        isARepeat: Bool,
+        isSettingsTextFieldFocused: Bool
+    ) -> Bool {
+        guard keyCode == 53, !isARepeat else { return false }
+        let chordModifiers: NSEvent.ModifierFlags = [.command, .control, .option, .shift]
+        guard flags.intersection(.deviceIndependentFlagsMask)
+            .intersection(chordModifiers).isEmpty else { return false }
+        return !isSettingsTextFieldFocused
+    }
+
+    deinit {
+        MainActor.assumeIsolated { removeMonitorsAndObservers() }
+    }
+
+    private func removeMonitorsAndObservers() {
+        if let localMonitor { NSEvent.removeMonitor(localMonitor) }
+        for token in spaceObservers {
+            NSWorkspace.shared.notificationCenter.removeObserver(token)
+        }
+        // guardSurface is released with self; its own stop() removes its
+        // registrations. No cycle: its onHideChanged captures [weak self].
+    }
+
     var debugDescription: String {
         let responder = String(describing: type(of: panel.firstResponder ?? NSNull()))
         return "visible=\(panel.isVisible) key=\(panel.isKeyWindow) alpha=\(panel.alphaValue) frame=\(panel.frame) screen=\(targetScreen().localizedName) responder=\(responder)"
@@ -104,8 +132,20 @@ final class NotchPanelController {
             guard let self else { return event }
             if event.keyCode == 53 {
                 if HotkeyCenter.shared.isRecordingShortcut { return event }
-                self.session.dismiss()
-                return nil
+                let fr = panel.firstResponder
+                let inSettingsField = session.isSettingsOpen
+                    && !(fr is InputTextView)
+                    && (fr is NSTextView || fr is NSTextField)
+                if Self.shouldDismissOnEscape(
+                    keyCode: event.keyCode,
+                    flags: event.modifierFlags,
+                    isARepeat: event.isARepeat,
+                    isSettingsTextFieldFocused: inSettingsField
+                ) {
+                    session.dismiss()
+                    return nil
+                }
+                return event
             }
             let command = event.modifierFlags.intersection(.deviceIndependentFlagsMask).contains(.command)
             if command, event.charactersIgnoringModifiers?.lowercased() == "c",

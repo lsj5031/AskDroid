@@ -9,9 +9,15 @@ import Network
 /// Prime *before* the first turn, with the HUD hidden, so the dialog is frontmost.
 enum LocalNetworkPermission {
     private static var primedKey: String {
-        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "unknown"
-        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "unknown"
-        return "hasPrimedLocalNetwork_\(version)_\(build)"
+        primedKey(shortVersion: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "unknown")
+    }
+
+    /// Keyed on marketing version only. The build number (git-stamped)
+    /// changes every commit; including it would re-prime on every local
+    /// build. Ad-hoc cdhash churn resetting TCC is not fixable here —
+    /// that needs a stable signing identity (see audit follow-ups).
+    static func primedKey(shortVersion: String) -> String {
+        "hasPrimedLocalNetwork_\(shortVersion)"
     }
 
     static var shouldPrime: Bool {
@@ -27,9 +33,20 @@ enum LocalNetworkPermission {
     /// first such connection. No data is sent; the connection is cancelled after ~1s.
     static func prime() {
         guard shouldPrime else { return }
-        UserDefaults.standard.set(true, forKey: primedKey)
+        let key = primedKey
         let conn = NWConnection(host: NWEndpoint.Host("192.168.1.1"), port: NWEndpoint.Port(integerLiteral: 80), using: .tcp)
-        conn.stateUpdateHandler = { _ in }
+        // Only mark primed once the connection reaches a terminal state
+        // (.ready = prompt answered/allowed, .failed = decided). Setting the
+        // flag up front meant a dismissed prompt or an app exit inside the
+        // 1.2s window suppressed priming forever for this version.
+        conn.stateUpdateHandler = { state in
+            switch state {
+            case .ready, .failed:
+                UserDefaults.standard.set(true, forKey: key)
+            default:
+                break
+            }
+        }
         conn.start(queue: .global(qos: .utility))
         DispatchQueue.global().asyncAfter(deadline: .now() + 1.2) {
             conn.cancel()

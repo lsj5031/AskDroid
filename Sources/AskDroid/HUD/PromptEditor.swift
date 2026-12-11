@@ -213,6 +213,7 @@ final class InputTextView: NSTextView {
     /// up with the caret instead of relying on an overlay's magic padding.
     var placeholder = "" {
         didSet {
+            setAccessibilityLabel(placeholder)
             guard placeholder != oldValue else { return }
             needsDisplay = true
         }
@@ -228,12 +229,19 @@ final class InputTextView: NSTextView {
     @objc func saveDocumentAs(_ sender: Any?) {}
     @objc func saveDocumentTo(_ sender: Any?) {}
 
+    private func removeWindowObservers() {
+        for token in windowObservers {
+            NotificationCenter.default.removeObserver(token)
+        }
+        windowObservers.removeAll()
+    }
+
+    deinit { MainActor.assumeIsolated { removeWindowObservers() } }
+
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        guard let window else {
-            windowObservers.removeAll()
-            return
-        }
+        removeWindowObservers()
+        guard let window else { return }
         let center = NotificationCenter.default
         windowObservers = [
             center.addObserver(forName: NSWindow.didBecomeKeyNotification, object: window, queue: .main) { [weak self] _ in

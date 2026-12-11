@@ -36,7 +36,20 @@ final class SurfaceGuard {
         start()
     }
 
+    func stop() {
+        restoreTask?.cancel(); restoreTask = nil
+        if let localMonitor { NSEvent.removeMonitor(localMonitor); self.localMonitor = nil }
+        if let globalMonitor { NSEvent.removeMonitor(globalMonitor); self.globalMonitor = nil }
+        if let workspaceObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(workspaceObserver)
+            self.workspaceObserver = nil
+        }
+    }
+
+    deinit { MainActor.assumeIsolated { stop() } }
+
     func start() {
+        stop()
         let handler: (NSEvent) -> Void = { [weak self] event in
             guard let self, Self.isScreenshotChord(event) else { return }
             Task { @MainActor in
@@ -111,14 +124,22 @@ final class SurfaceGuard {
         refresh()
     }
 
+    nonisolated static func timedHideShouldExpire(expected: Date?, current: Date?) -> Bool {
+        expected != nil && expected == current
+    }
+
     private func scheduleTimedRestore() {
         restoreTask?.cancel()
         guard let hideUntil else { return }
-        let delay = max(hideUntil.timeIntervalSinceNow, 0.2)
+        let expected = hideUntil
+        let delay = max(expected.timeIntervalSinceNow, 0.2)
         restoreTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
             guard !Task.isCancelled else { return }
-            await MainActor.run { self?.timedHideExpired() }
+            await MainActor.run { [weak self] in
+                guard let self, Self.timedHideShouldExpire(expected: expected, current: self.hideUntil) else { return }
+                self.timedHideExpired()
+            }
         }
     }
 
