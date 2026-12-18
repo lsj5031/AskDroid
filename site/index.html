@@ -1,0 +1,311 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AskDroid — ask Pi or Droid from your Mac notch</title>
+  <meta name="description" content="AskDroid is a native macOS notch HUD for Pi and Droid coding CLIs. Press one hotkey, ask a question, paste images, watch the answer stream, and keep the Markdown file. Free and open source.">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#0e0e10">
+  <link rel="icon" href="assets/brand/icon.png" type="image/png">
+  <link rel="apple-touch-icon" href="assets/brand/icon.png">
+  <meta property="og:title" content="AskDroid — ask Pi or Droid from your Mac notch">
+  <meta property="og:description" content="A native macOS notch HUD for Pi and Droid coding CLIs. One hotkey, streaming answers, image paste, saved Markdown.">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://lsj5031.github.io/AskDroid/">
+  <meta property="og:image" content="https://lsj5031.github.io/AskDroid/assets/video/askdroid-promo-poster.png">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header class="site-header">
+    <div class="wrap header-inner">
+      <a class="brand" href="#top" aria-label="AskDroid home">
+        <span class="brand-notch" aria-hidden="true"><span class="brand-lens"></span></span>
+        <span>AskDroid</span>
+      </a>
+      <nav aria-label="Main">
+        <a href="#what">What it does</a>
+        <a href="#video">Video</a>
+        <a href="#screenshots">Screenshots</a>
+        <a href="#install">Install</a>
+        <a href="#privacy">Privacy</a>
+        <a href="#limits">Limits</a>
+        <a href="https://github.com/lsj5031/AskDroid">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main">
+    <section class="hero" id="top">
+      <div class="notch-strip" aria-hidden="true">
+        <div class="notch-strip-inner">
+          <span>Finder</span>
+          <span class="strip-menu">File&nbsp;&nbsp; Edit&nbsp;&nbsp; View&nbsp;&nbsp; Go&nbsp;&nbsp; Window&nbsp;&nbsp; Help</span>
+          <span>Tue 18 Aug&nbsp; 10:03</span>
+        </div>
+        <div class="notch-cutout"><span class="notch-lens"></span></div>
+      </div>
+      <div class="wrap hero-inner">
+        <img class="hero-icon" src="assets/brand/icon.png" width="96" height="96" alt="AskDroid icon: a dark notch HUD with one amber Ask button">
+        <p class="kicker">macOS notch HUD for coding CLIs</p>
+        <h1>One hotkey. Ask Pi or Droid. From the notch.</h1>
+        <p class="lede">Press <kbd>⌃⌘D</kbd> from any app. A HUD drops out of the camera notch. Type a question or paste images, watch the answer stream, hide it to a pill, and keep the Markdown file. AskDroid is a native Swift app that talks to the <code>pi</code> or <code>droid</code> CLI you already use.</p>
+        <div class="actions">
+          <a class="btn btn-primary" href="https://github.com/lsj5031/AskDroid/releases/latest">
+            <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 21h14"/></svg>
+            Download for macOS <span class="btn-meta">v0.2.0 · zip</span>
+          </a>
+          <a class="btn btn-ghost" href="https://github.com/lsj5031/AskDroid">View on GitHub</a>
+        </div>
+        <p class="hero-note">macOS 14 or later · Needs Pi or Droid CLI · Free and open source (MIT)</p>
+        <p class="win-note">On Windows? Try <a href="https://github.com/lsj5031/AskDroid-win">AskDroid for Windows</a> →</p>
+      </div>
+      <div class="wrap">
+        <figure class="hero-shot">
+          <div class="hud-rail" aria-hidden="true"><span class="hud-notch"></span></div>
+          <img class="hero-screen" src="assets/screenshots/answer.png" width="1120" height="766" alt="AskDroid hanging from the notch, showing a finished answer with Copy, Open file, and New buttons." fetchpriority="high">
+          <figcaption>The HUD on a notched MacBook. External displays and older Macs get a floating capsule instead.</figcaption>
+        </figure>
+      </div>
+    </section>
+
+    <section class="section section-alt" id="what">
+      <div class="wrap">
+        <p class="kicker">What it does</p>
+        <h2>A front door to the CLI you already run.</h2>
+        <p class="section-intro">AskDroid is not another chatbot. It is a small native surface that speaks JSON over stdio to your local <code>pi --mode rpc</code> or <code>droid exec</code> process, so your own tools, models and credentials do the work.</p>
+        <div class="feature-grid">
+          <article class="feature">
+            <span class="feature-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="3"/><path d="M8 10h8"/><path d="M8 14h5"/></svg>
+            </span>
+            <h3>One hotkey from any app</h3>
+            <p>The default is <kbd>⌃⌘D</kbd>. The HUD expands from the notch, or floats near the top on a Mac without one. No Dock icon, no menu bar item. Change the hotkey in Settings.</p>
+          </article>
+          <article class="feature">
+            <span class="feature-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v6"/><path d="M8 7h8"/><circle cx="12" cy="15" r="6"/></svg>
+            </span>
+            <h3>Pi or Droid</h3>
+            <p>Pi is the default engine. Switch to Droid in Settings. Blank fields use the CLI's own defaults: model, reasoning effort, working directory and binary path all stay in your control.</p>
+          </article>
+          <article class="feature">
+            <span class="feature-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="8.5" cy="10" r="1.5"/><path d="m21 16-5-5-8 8"/></svg>
+            </span>
+            <h3>Images, pasted or dropped</h3>
+            <p>Paste or drop PNG, JPEG, GIF or WebP images into a question. They go with the prompt and are saved beside the answer.</p>
+          </article>
+          <article class="feature">
+            <span class="feature-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16"/><path d="M4 12h10"/><path d="M4 18h13"/><path d="m17 10 3 2-3 2"/></svg>
+            </span>
+            <h3>Live streaming answers</h3>
+            <p>The answer streams token by token, with elapsed time and token counts. While a turn runs, <kbd>⌘Return</kbd> steers on Pi or queues, and <kbd>⇧⌘Return</kbd> always queues. Drop a queued message with ×.</p>
+          </article>
+          <article class="feature">
+            <span class="feature-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 4h14v5a7 7 0 0 1-14 0Z"/><path d="M9 20h6"/><path d="M12 16v4"/></svg>
+            </span>
+            <h3>Hide it to a pill</h3>
+            <p>Press <kbd>Esc</kbd> mid-run and the HUD collapses to a pill beside the notch. A finished pill shows the run time and fades; a failure stays until you open the HUD. Hover to keep it.</p>
+          </article>
+          <article class="feature">
+            <span class="feature-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
+            </span>
+            <h3>Multi-turn and history</h3>
+            <p>Keep the session alive for follow-ups. Click the clock to list saved Pi or Droid sessions for this workspace or every folder, and resume one in its own folder. Answers are archived as Markdown in Application Support.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="video">
+      <div class="wrap">
+        <p class="kicker">Promo video</p>
+        <h2>See the HUD in action</h2>
+        <p class="section-intro">30 seconds, silent. Press the hotkey, watch an answer stream, copy it, hide to the pill, resume an old session and open Settings. Every frame is a real render from the current app.</p>
+        <div class="video-shell">
+          <div class="video-frame">
+            <video controls preload="none" playsinline poster="assets/video/askdroid-promo-poster.png" width="1920" height="1080">
+              <source src="assets/video/askdroid-promo.mp4" type="video/mp4">
+              <source src="assets/video/askdroid-promo.webm" type="video/webm">
+              Your browser cannot play this video. <a href="assets/video/askdroid-promo.mp4">Download the MP4</a>.
+            </video>
+          </div>
+        </div>
+        <p class="video-note">No audio. <a href="assets/video/askdroid-promo.mp4">Open the MP4</a> · <a href="assets/video/askdroid-promo.webm">WebM</a> · <a href="assets/video/askdroid-promo.gif">GIF</a> · <a href="assets/video/askdroid-promo-poster.png">Poster</a></p>
+      </div>
+    </section>
+
+    <section class="section section-alt" id="screenshots">
+      <div class="wrap">
+        <p class="kicker">Screenshots</p>
+        <h2>A look inside the notch</h2>
+        <p class="section-intro">Real renders from the app's own screenshot tool, on the dark HUD surface.</p>
+        <div class="shot-grid">
+          <figure class="shot">
+            <img src="assets/screenshots/composer.png" width="1120" height="402" loading="lazy" alt="The AskDroid composer: a question typed in, with Pi as the engine and an Ask button.">
+            <figcaption><strong>The composer.</strong> Press the hotkey, type, and ask. The HUD sits under the notch.</figcaption>
+          </figure>
+          <figure class="shot">
+            <img src="assets/screenshots/progress.png" width="1120" height="880" loading="lazy" alt="AskDroid streaming an answer, showing elapsed time, token counts, Cancel, Copy and the follow-up composer with Queue and Steer.">
+            <figcaption><strong>A run in progress.</strong> Streaming text, elapsed time and token counts, with Steer and Queue below.</figcaption>
+          </figure>
+          <figure class="shot">
+            <img src="assets/screenshots/answer.png" width="1120" height="766" loading="lazy" alt="AskDroid showing a finished answer with Copy, Open file and New buttons.">
+            <figcaption><strong>The finished answer.</strong> Copy it, open the saved Markdown file, or start a new question.</figcaption>
+          </figure>
+          <figure class="shot">
+            <img src="assets/screenshots/history.png" width="1120" height="826" loading="lazy" alt="AskDroid session history listing past Pi sessions with title, first prompt, age, message count and folder.">
+            <figcaption><strong>Session history.</strong> Saved Pi or Droid sessions for this workspace or all folders, ready to resume.</figcaption>
+          </figure>
+          <figure class="shot shot-pill">
+            <img src="assets/screenshots/pill.png" width="784" height="64" loading="lazy" alt="The compact AskDroid pill beside the notch, showing Thinking and an elapsed time of 4.6 seconds.">
+            <figcaption><strong>The compact pill.</strong> The HUD collapses to a pill that keeps the status beside the notch.</figcaption>
+          </figure>
+          <figure class="shot shot-tall">
+            <img src="assets/screenshots/settings.png" width="1120" height="1504" loading="lazy" alt="AskDroid settings with engine, hotkey, model override, reasoning, autonomy, working directory, answers folder, binary path and launch at login.">
+            <figcaption><strong>Settings.</strong> Engine, hotkey, model, reasoning, autonomy, folders and launch at login.</figcaption>
+          </figure>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="install">
+      <div class="wrap install-layout">
+        <div class="install-copy">
+          <p class="kicker">Install</p>
+          <h2>Download, open, press ⌃⌘D.</h2>
+          <p class="section-intro">AskDroid needs macOS 14 or later and a working Pi or Droid CLI that is already signed in to your model account.</p>
+          <ol class="steps">
+            <li><strong>Download the zip.</strong> Get <code>AskDroid-0.2.0-macOS.zip</code> from the <a href="https://github.com/lsj5031/AskDroid/releases/latest">latest release</a>.</li>
+            <li><strong>Unzip and move it.</strong> Put <code>AskDroid.app</code> in your Applications folder.</li>
+            <li><strong>Open it once.</strong> The build is ad-hoc signed, not notarized, so macOS may block the first launch. Right-click <strong>AskDroid</strong> in Finder and choose <strong>Open</strong>, or run <code>xattr -dr com.apple.quarantine "/Applications/AskDroid.app"</code>.</li>
+            <li><strong>Press ⌃⌘D.</strong> The app has no Dock icon and no menu bar item. The hotkey is the front door. Turn on <strong>Launch at login</strong> in Settings if you like.</li>
+          </ol>
+          <div class="note">
+            <h3>Good to know</h3>
+            <p>The HUD uses the real notch size on notched MacBooks and a floating capsule on external displays and older Macs. If the answer fails with a connection error, macOS Local Network permission is probably off: enable AskDroid in <strong>System Settings → Privacy &amp; Security → Local Network</strong>, then quit and relaunch.</p>
+          </div>
+          <p class="install-links">
+            <a class="text-link" href="https://github.com/lsj5031/AskDroid/blob/main/README.md">Read the full guide in the README →</a>
+            <a class="text-link" href="https://github.com/lsj5031/AskDroid">Source code on GitHub →</a>
+          </p>
+        </div>
+        <aside class="install-card" aria-label="Download">
+          <img src="assets/brand/icon.png" alt="" width="88" height="88" aria-hidden="true">
+          <h3>AskDroid 0.2.0</h3>
+          <p>macOS 14 or later<br>Zip · MIT license</p>
+          <a class="btn btn-primary" href="https://github.com/lsj5031/AskDroid/releases/latest">Download for macOS</a>
+          <a class="btn btn-ghost" href="https://github.com/lsj5031/AskDroid/releases/latest">Release notes</a>
+          <p class="card-win">Using Windows? <a href="https://github.com/lsj5031/AskDroid-win">AskDroid for Windows</a>.</p>
+        </aside>
+      </div>
+      <div class="wrap">
+        <div class="code-card">
+          <div class="code-title"><span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>Build from source</div>
+          <pre><code>git clone https://github.com/lsj5031/AskDroid.git
+cd AskDroid
+./scripts/build-app.sh
+open dist/AskDroid.app</code></pre>
+        </div>
+        <p class="after-code">Needs Xcode command-line tools with Swift 6 on macOS 14 or later. The build makes an app for your Mac's architecture (Apple silicon or Intel), not a universal binary.</p>
+      </div>
+    </section>
+
+    <section class="section section-alt" id="privacy">
+      <div class="wrap">
+        <p class="kicker">Permissions and privacy</p>
+        <h2>Your CLI talks. AskDroid just shows you.</h2>
+        <p class="section-intro">No account, no analytics, no tracking domains. AskDroid does not contact any server of its own; prompts go only to your local <code>pi</code> or <code>droid</code> CLI over stdio.</p>
+        <div class="privacy-grid">
+          <article class="privacy-card">
+            <h3>Local Network permission</h3>
+            <p>If your CLI reaches a model server on your local network, such as Ollama or a local MLX server, macOS asks for Local Network permission the first time. Click <strong>Allow</strong>. If you miss the prompt, enable AskDroid in <strong>System Settings → Privacy &amp; Security → Local Network</strong> and relaunch the app.</p>
+          </article>
+          <article class="privacy-card">
+            <h3>Droid autonomy</h3>
+            <p>With Droid, default autonomy is <strong>High</strong>: it can edit files, run commands and push, scoped to the sandboxed working directory. Choose <strong>Read-only</strong> in Settings to disable tools. Pi runs tools based on your prompt context.</p>
+          </article>
+          <article class="privacy-card">
+            <h3>Screen privacy</h3>
+            <p>The HUD is excluded from normal screen capture, and the compact pill hides during system screenshots and Screenshot.app. A hotkey-triggered panel still shows, and ScreenCaptureKit recorders on macOS 15 and newer can still see the HUD.</p>
+          </article>
+          <article class="privacy-card">
+            <h3>Where data stays</h3>
+            <p>Settings, archived answers and the default workspace live in <code>~/Library/Application Support/AskDroid/</code>. Session history is read from the Pi and Droid session folders on your Mac. The app's privacy manifest declares no collected data and no tracking.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="limits">
+      <div class="wrap">
+        <p class="kicker">Known limits</p>
+        <h2>What it does not do</h2>
+        <div class="limits-grid">
+          <div class="limit">
+            <h3>macOS only</h3>
+            <p>There is no Linux build. Windows users can try <a href="https://github.com/lsj5031/AskDroid-win">AskDroid for Windows</a>.</p>
+          </div>
+          <div class="limit">
+            <h3>Not notarized</h3>
+            <p>Release builds are ad-hoc signed, so Gatekeeper may ask you to open the app from Finder the first time.</p>
+          </div>
+          <div class="limit">
+            <h3>Host architecture only</h3>
+            <p>Builds target the Mac's own architecture (Apple silicon or Intel), not a universal binary. Use the release for your Mac.</p>
+          </div>
+          <div class="limit">
+            <h3>Dark HUD only</h3>
+            <p>The HUD is charcoal with one amber accent. Light mode is not available.</p>
+          </div>
+          <div class="limit">
+            <h3>Resume keeps context, not a transcript</h3>
+            <p>Earlier messages of a resumed session stay in the agent's context; they are not replayed into the HUD. An empty transcript shows the earlier message count.</p>
+          </div>
+          <div class="limit">
+            <h3>No interactive permission prompts</h3>
+            <p>The HUD does not show an agent's in-run permission prompts. Set Droid autonomy in Settings if you want tools limited.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section cta" id="feedback">
+      <div class="wrap cta-inner">
+        <img src="assets/brand/icon.png" alt="" width="72" height="72" aria-hidden="true">
+        <h2>Found a bug or have an idea?</h2>
+        <p>Open an issue on GitHub. Please say which engine (Pi or Droid) and macOS version you use.</p>
+        <div class="actions">
+          <a class="btn btn-primary" href="https://github.com/lsj5031/AskDroid/issues">Open an issue</a>
+          <a class="btn btn-ghost" href="https://github.com/lsj5031/AskDroid">Source on GitHub</a>
+          <a class="btn btn-ghost" href="https://github.com/lsj5031/AskDroid/releases">Releases</a>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="wrap footer-inner">
+      <div class="footer-brand">
+        <img src="assets/brand/icon.png" alt="" width="30" height="30" aria-hidden="true">
+        <span>AskDroid</span>
+      </div>
+      <p>Free and open source under the MIT license. Independent client, not affiliated with Pi or Factory.</p>
+      <nav aria-label="Footer">
+        <a href="https://github.com/lsj5031/AskDroid">GitHub</a>
+        <a href="https://github.com/lsj5031/AskDroid/blob/main/README.md">README</a>
+        <a href="https://github.com/lsj5031/AskDroid/releases">Releases</a>
+        <a href="https://github.com/lsj5031/AskDroid/issues">Issues</a>
+        <a href="https://github.com/lsj5031/AskDroid-win">Windows client</a>
+        <a href="https://github.com/lsj5031/AskDroid/blob/main/LICENSE">License</a>
+      </nav>
+    </div>
+  </footer>
+</body>
+</html>
